@@ -1,4 +1,4 @@
-import { addMonthsIso, diffDaysIso, todayIsoDate } from './money';
+import { addMonthsIso, diffDaysIso, MAX_AMOUNT_CENTS, parseIsoDate, todayIsoDate, toIsoDate } from './money';
 import type { Loan, LoanRepayment } from './types';
 
 export type LoanHealthBadge = 'repaid' | 'overdue' | 'due_soon' | 'active';
@@ -49,9 +49,8 @@ export function calculateElapsedPeriods(
   periodMonths = 2
 ): number {
   let periods = 1;
-  while (diffDaysIso(addMonthsIso(startDate, periods * periodMonths), asOfDate) > 0) {
+  while (periods < 120 && diffDaysIso(addMonthsIso(startDate, periods * periodMonths), asOfDate) > 0) {
     periods += 1;
-    if (periods > 120) break; // safety cap (20 years)
   }
   return periods;
 }
@@ -70,18 +69,36 @@ export function calculateLoanSummary(
   alertDaysBefore = 7
 ): LoanSummary {
   const interestPerPeriodCents = Math.round(loan.principalCents * loan.ratePerPeriod);
-  const totalRepaidCents = repayments.reduce((sum, r) => sum + r.amountCents, 0);
+  // The persisted status is only a cache. Replay this loan's ledger in date order:
+  // a deleted payment can reopen a loan, and a settled loan stops accruing at payoff.
+  const payments = repayments
+    .filter((r) =>
+      r.loanId === loan.id &&
+      Number.isSafeInteger(r.amountCents) &&
+      r.amountCents > 0 && r.amountCents <= MAX_AMOUNT_CENTS &&
+      r.paidAt >= loan.startDate && r.paidAt <= asOfDate &&
+      toIsoDate(parseIsoDate(r.paidAt)) === r.paidAt
+    )
+    .sort((a, b) => a.paidAt.localeCompare(b.paidAt));
+  let totalRepaidCents = 0;
+  let settledPeriods: number | undefined;
+  const plannedTotal = loan.principalCents + loan.plannedPeriods * interestPerPeriodCents;
+  for (const payment of payments) {
+    totalRepaidCents += payment.amountCents;
+    if (settledPeriods !== undefined || totalRepaidCents < plannedTotal) continue;
 
-  const elapsedPeriods =
-    loan.status === 'repaid'
-      ? Math.max(1, loan.plannedPeriods)
-      : calculateElapsedPeriods(loan.startDate, asOfDate, loan.periodMonths);
+    const periods = calculateElapsedPeriods(loan.startDate, payment.paidAt, loan.periodMonths);
+    const owed = loan.principalCents + Math.max(loan.plannedPeriods, periods) * interestPerPeriodCents;
+    if (totalRepaidCents >= owed) settledPeriods = periods;
+  }
+  const elapsedPeriods = settledPeriods ??
+    calculateElapsedPeriods(loan.startDate, asOfDate, loan.periodMonths);
 
   const billedPeriods = Math.max(loan.plannedPeriods, elapsedPeriods);
   const totalInterestCents = interestPerPeriodCents * billedPeriods;
   const totalOwedCents = loan.principalCents + totalInterestCents;
   const remainingBalanceCents = Math.max(0, totalOwedCents - totalRepaidCents);
-  const isFullyRepaid = loan.status === 'repaid' || remainingBalanceCents === 0;
+  const isFullyRepaid = remainingBalanceCents === 0;
 
   const effectiveDueDate =
     billedPeriods > loan.plannedPeriods

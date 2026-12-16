@@ -1,7 +1,8 @@
 import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import React, { useEffect, useState } from 'react';
-import { ActivityIndicator, Image, StyleSheet, Text, View } from 'react-native';
+import { Image, Platform, StyleSheet, Text, View } from 'react-native';
+import { preventScreenCaptureAsync, enableAppSwitcherProtectionAsync } from 'expo-screen-capture';
 import {
   SafeAreaProvider,
   useSafeAreaInsets,
@@ -12,15 +13,19 @@ import { BookProvider, useBook } from '../context/BookContext';
 import { colors, radius, spacing } from '../theme/tokens';
 
 function RootNavigator() {
-  const { ready, appUnlocked, unlockApp, settings, t } = useBook();
+  const { ready, appUnlocked, startupError, permissions, unlockApp, settings, t } = useBook();
   const insets = useSafeAreaInsets();
   const [splashDone, setSplashDone] = useState(false);
 
+  const [unlocking, setUnlocking] = useState(false);
+  const [unlockFailed, setUnlockFailed] = useState(false);
+  const fr = settings.language === 'fr';
   useEffect(() => {
-    if (ready && splashDone && !appUnlocked) {
-      void unlockApp();
+    void preventScreenCaptureAsync('private-ledger').catch(() => undefined);
+    if (Platform.OS === 'ios') {
+      void enableAppSwitcherProtectionAsync(1).catch(() => undefined);
     }
-  }, [ready, splashDone, appUnlocked, unlockApp]);
+  }, []);
 
   if (!splashDone) {
     return (
@@ -31,16 +36,19 @@ function RootNavigator() {
     );
   }
 
-  if (!ready) {
+  if (startupError) {
     return (
-      <View style={styles.center}>
-        <StatusBar style="dark" />
-        <ActivityIndicator size="large" color={colors.primary} />
+      <View style={[styles.center, { padding: spacing.lg }]}>
+        <Text style={styles.lockTitle}>{fr ? 'Registre protégé indisponible' : 'Protected ledger unavailable'}</Text>
+        <Text style={styles.lockSub}>
+          {fr ? 'Ne désinstallez pas l’application et n’effacez pas ses données. Contactez le responsable du registre pour obtenir une migration ou une récupération sécurisée.'
+            : 'Do not uninstall the app or clear its data. Contact the ledger owner for a supported migration or recovery.'}
+        </Text>
       </View>
     );
   }
 
-  if (!appUnlocked) {
+  if (!appUnlocked || !ready) {
     return (
       <View
         style={[
@@ -59,14 +67,26 @@ function RootNavigator() {
             resizeMode="cover"
           />
         </View>
-        <Text style={styles.lockTitle}>{settings.groupName}</Text>
+        <Text style={styles.lockTitle}>Cotisation Fraternité</Text>
         <Text style={styles.lockSub}>{t.settings.unlockAppTitle}</Text>
         <PrimaryButton
           label={t.settings.unlockAppButton}
           icon="finger-print-outline"
-          onPress={() => void unlockApp()}
+          disabled={unlocking}
+          onPress={async () => {
+            setUnlocking(true);
+            const ok = await unlockApp();
+            setUnlockFailed(!ok);
+            setUnlocking(false);
+          }}
           style={styles.unlockButton}
         />
+        {unlockFailed ? (
+          <Text style={styles.lockSub}>
+            {fr ? 'Déverrouillage refusé. Configurez un code de verrouillage de l’appareil, puis réessayez.'
+              : 'Unlock failed. Make sure a device screen lock is configured, then try again.'}
+          </Text>
+        ) : null}
       </View>
     );
   }
@@ -87,34 +107,30 @@ function RootNavigator() {
           contentStyle: { backgroundColor: colors.background },
         }}
       >
-        <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
-        <Stack.Screen
-          name="meeting/[id]"
-          options={{ title: t.meetings.title }}
-        />
-        <Stack.Screen name="loan/[id]" options={{ title: t.loans.title }} />
-        <Stack.Screen
-          name="member/[id]"
-          options={{ title: t.members.profileTitle }}
-        />
-        <Stack.Screen
-          name="settings"
-          options={{ title: t.settings.title }}
-        />
-        <Stack.Screen
-          name="bureau"
-          options={{ title: t.bureau.title }}
-        />
-        <Stack.Screen
-          name="sync"
-          options={{ title: t.sync.title }}
-        />
+        <Stack.Screen name="settings" options={{ title: t.settings.title }} />
+        <Stack.Protected guard={permissions.isAnyAdmin}>
+          <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+          <Stack.Screen name="meeting/[id]" options={{ title: t.meetings.title }} />
+          <Stack.Screen name="loan/[id]" options={{ title: t.loans.title }} />
+          <Stack.Screen name="member/[id]" options={{ title: t.members.profileTitle }} />
+        </Stack.Protected>
+        <Stack.Protected guard={permissions.isSuperAdmin}>
+          <Stack.Screen name="bureau" options={{ title: t.bureau.title }} />
+        </Stack.Protected>
       </Stack>
     </>
   );
 }
 
 export default function RootLayout() {
+  if (Platform.OS !== 'ios' && Platform.OS !== 'android') {
+    return (
+      <View style={styles.center}>
+        <Text>This ledger is only available in the protected native app.</Text>
+        <Text>Ce registre est uniquement disponible dans l’application native protégée.</Text>
+      </View>
+    );
+  }
   return (
     <SafeAreaProvider>
       <BookProvider>

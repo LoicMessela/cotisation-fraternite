@@ -89,3 +89,45 @@ describe('loanMath (5% simple interest every 2 months)', () => {
     expect(rows[3].totalDueCents).toBe(240000); // 2,400 EUR
   });
 });
+
+describe('repayment ledger integrity', () => {
+  const loan = makeLoan({ status: 'repaid' });
+  const partial: LoanRepayment = {
+    id: 'r1', loanId: loan.id, paidAt: '2026-02-01', amountCents: 50000, note: '',
+  };
+  const last = { ...partial, id: 'r2', paidAt: '2026-03-01', amountCents: 55000 };
+
+  it('reopens a formerly repaid loan after removing its final payment', () => {
+    const repaid = calculateLoanSummary(loan, [last, partial], '2026-03-02');
+    expect(repaid.isFullyRepaid).toBe(true);
+    expect(repaid.billedPeriods).toBe(1);
+
+    const reopened = calculateLoanSummary(loan, [partial], '2026-03-02');
+    expect(reopened.isFullyRepaid).toBe(false);
+    expect(reopened.remainingBalanceCents).toBe(60000);
+    expect(reopened.badge).toBe('overdue');
+    expect(calculateLoanSummary(loan, [], '2026-02-28').remainingBalanceCents).toBe(105000);
+  });
+
+  it('keeps overdue interest through late settlement but stops charging after that', () => {
+    const late = { ...last, paidAt: '2026-03-02' };
+    const underpaid = calculateLoanSummary(loan, [partial, late], '2026-03-02');
+    expect(underpaid.remainingBalanceCents).toBe(5000);
+    const settled = calculateLoanSummary(
+      makeLoan(), [{ ...late, amountCents: 60000 }, partial], '2026-12-01'
+    );
+    expect(settled.isFullyRepaid).toBe(true);
+    expect(settled.totalOwedCents).toBe(110000);
+    expect(settled.billedPeriods).toBe(2);
+  });
+
+  it('excludes future, unrelated and invalid entries from the balance', () => {
+    const summary = calculateLoanSummary(loan, [
+      partial, last, { ...last, loanId: 'other', paidAt: '2026-02-15' },
+      { ...last, paidAt: '2026-02-15', amountCents: -1 },
+      { ...last, paidAt: '2026-01-32' },
+    ], '2026-02-28');
+    expect(summary.totalRepaidCents).toBe(50000);
+    expect(summary.isFullyRepaid).toBe(false);
+  });
+});

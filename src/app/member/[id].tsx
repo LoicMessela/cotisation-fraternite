@@ -41,8 +41,6 @@ export default function MemberProfileScreen() {
     );
   }
 
-  const isMe = settings.currentMemberId === member.id;
-  const canSelfDelete = isMe && member.isActive;
   const canSuperAdminDelete = permissions.canHardDelete;
 
   const potsReceived = meetings.filter((m) => m.recipientMemberId === member.id);
@@ -70,9 +68,7 @@ export default function MemberProfileScreen() {
 
   const handleAnonymize = () => {
     Alert.alert(
-      canSelfDelete && !canSuperAdminDelete
-        ? t.members.deleteMyProfile
-        : t.members.anonymizeMember,
+      t.members.anonymizeMember,
       t.members.anonymizeConfirm,
       [
         { text: t.common.cancel, style: 'cancel' },
@@ -115,7 +111,6 @@ export default function MemberProfileScreen() {
           <View style={{ flex: 1 }}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <Text style={styles.name}>{member.fullName}</Text>
-              {isMe ? <StatusPill label={t.members.thisIsMe} tone="info" /> : null}
             </View>
             <Text style={styles.mutedText}>
               #{member.rotationOrder} • {t.roles[member.role]}
@@ -248,14 +243,12 @@ export default function MemberProfileScreen() {
       </Card>
 
       {/* Member Self-Delete (Anonymize) or Super Admin Deletion */}
-      {canSelfDelete || canSuperAdminDelete ? (
+      {canSuperAdminDelete ? (
         <View style={{ marginTop: spacing.xl, gap: spacing.sm }}>
           {member.isActive ? (
             <SecondaryButton
               label={
-                canSelfDelete && !canSuperAdminDelete
-                  ? t.members.deleteMyProfile
-                  : t.members.anonymizeMember
+                t.members.anonymizeMember
               }
               icon="person-remove-outline"
               danger

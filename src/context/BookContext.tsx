@@ -1,17 +1,18 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { AppState } from 'react-native';
 import { createId } from '../data/id';
 import * as repo from '../data/repositories';
 import { buildSampleBackupPayload } from '../data/sampleData';
 import { calculateLoanSummary, computeLoanDueDate } from '../domain/loanMath';
 import { todayIsoDate } from '../domain/money';
+import { ledgerInput, requireValidInput } from '../domain/ledgerInput';
 import {
-  getEligibleBureauMembers,
   getPermissions,
-  isBureauRole,
   type Permissions,
 } from '../domain/permissions';
 import {
   DEFAULT_SETTINGS,
+  type AccessLevel,
   type AppSettings,
   type BackupPayload,
   type Loan,
@@ -25,24 +26,27 @@ import {
   type SplitContributor,
 } from '../domain/types';
 import { translations, type TranslationDict } from '../i18n/translations';
-import * as cloudSync from '../services/cloudSync';
-import type { CloudGroupSnapshot, SyncStatus } from '../services/cloudSync';
 import {
   cancelLoanReminders,
+  clearLegacyLoanReminders,
   rescheduleAllActiveLoans,
   scheduleLoanReminders,
 } from '../services/notifications';
 import * as security from '../services/security';
-import { isCloudConfigured } from '../services/supabase';
+import { validateBackupJson } from '../domain/backupValidation';
+import { pickAndValidateBackupFile } from '../services/exportImport';
 
 interface BookContextValue {
   ready: boolean;
   appUnlocked: boolean;
   hasPin: boolean;
   hasSuperPin: boolean;
-  biometricsAvailable: boolean;
-  cloudConfigured: boolean;
-  syncStatus: SyncStatus;
+  ownerEnrollmentAllowed: boolean;
+  bookVersion: number;
+  pendingEncryptedBackup: string | null;
+  selectEncryptedBackup: () => Promise<void>;
+  clearPendingBackup: () => void;
+  startupError: boolean;
   settings: AppSettings;
   permissions: Permissions;
   t: TranslationDict;
@@ -58,10 +62,7 @@ interface BookContextValue {
   setupSuperAdminPin: (pin: string) => Promise<void>;
   setupBureauPin: (pin: string) => Promise<void>;
   unlockSuperAdminWithPin: (pin: string) => Promise<boolean>;
-  unlockSuperAdminWithBiometrics: () => Promise<boolean>;
-  unlockBureauAdminWithPin: (memberId: string, pin: string) => Promise<boolean>;
-  unlockAdminWithPin: (pin: string) => Promise<boolean>;
-  unlockAdminWithBiometrics: () => Promise<boolean>;
+  unlockBureauAdminWithPin: (pin: string) => Promise<boolean>;
   lockAdminMode: () => Promise<void>;
   toggleEligibleAdminRole: (role: MemberRole) => Promise<void>;
   assignRoleToMember: (memberId: string, role: MemberRole) => Promise<void>;
@@ -118,10 +119,6 @@ interface BookContextValue {
   removeLoan: (loan: Loan) => Promise<void>;
   exportBackup: () => Promise<BackupPayload>;
   importBackup: (payload: BackupPayload) => Promise<void>;
-  createCloudSpace: () => Promise<string>;
-  joinCloudSpace: (inviteCode: string) => Promise<void>;
-  syncNow: () => Promise<void>;
-  disconnectCloudSpace: () => Promise<void>;
   loadSampleData: () => Promise<void>;
   resetAllData: () => Promise<void>;
 }
@@ -130,11 +127,15 @@ const BookContext = createContext<BookContextValue | null>(null);
 
 export function BookProvider({ children }: { children: React.ReactNode }) {
   const [ready, setReady] = useState(false);
-  const [appUnlocked, setAppUnlocked] = useState(true);
+  const [appUnlocked, setAppUnlocked] = useState(false);
+  const [startupError, setStartupError] = useState(false);
   const [hasPin, setHasPin] = useState(false);
   const [hasSuperPin, setHasSuperPin] = useState(false);
-  const [biometricsAvailable, setBiometricsAvailable] = useState(false);
-  const [syncStatus, setSyncStatus] = useState<SyncStatus>('idle');
+  const [ownerEnrollmentAllowed, setOwnerEnrollmentAllowed] = useState(false);
+  const [bookVersion, setBookVersion] = useState(0);
+  const [pendingEncryptedBackup, setPendingEncryptedBackup] = useState<string | null>(null);
+  const backupPickerBusy = useRef(false);
+  const [sessionRole, setSessionRole] = useState<AccessLevel>('member');
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [members, setMembers] = useState<Member[]>([]);
   const [meetings, setMeetings] = useState<Meeting[]>([]);
@@ -144,317 +145,173 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
   const [loans, setLoans] = useState<Loan[]>([]);
   const [loanRepayments, setLoanRepayments] = useState<LoanRepayment[]>([]);
 
-  const cloudConfigured = isCloudConfigured();
-  const settingsRef = useRef<AppSettings>(settings);
-  settingsRef.current = settings;
-  const membersRef = useRef<Member[]>(members);
-  membersRef.current = members;
-  const latestRevisionRef = useRef<number>(settings.syncRevision);
-  latestRevisionRef.current = Math.max(latestRevisionRef.current, settings.syncRevision);
-  const isApplyingRemoteRef = useRef<boolean>(false);
+  const session = useRef({ unlocked: false, role: 'member' as AccessLevel, expiresAt: 0, epoch: 0 });
+  const authBusy = useRef(false);
+  const enrollmentBusy = useRef(false);
+  const background = useRef(false);
+  const expiryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const operations = useRef<Promise<unknown>>(Promise.resolve());
+  const serial = <A extends unknown[], R>(fn: (...args: A) => Promise<R>) =>
+    (...args: A): Promise<R> => {
+      const epoch = session.current.epoch;
+      const task = operations.current.then(() => {
+        if (session.current.epoch !== epoch) throw new Error('Local session changed. Unlock and try again.');
+        return fn(...args);
+      });
+      operations.current = task.catch(() => undefined);
+      return task;
+    };
+  const legacyCleared = useRef(false);
+  const credentialsRetired = useRef(false);
+
+  const lockAdminModeAction = useCallback(async () => {
+    Object.assign(session.current, { role: 'member', expiresAt: 0, epoch: session.current.epoch + 1 });
+    if (expiryTimer.current) clearTimeout(expiryTimer.current);
+    setSessionRole('member');
+  }, []);
+
+  useEffect(() => {
+    void clearLegacyLoanReminders().then(cleared => { legacyCleared.current = cleared; });
+    const listener = AppState.addEventListener('change', (state) => {
+      background.current = state === 'background';
+      if (state === 'background') {
+        session.current.unlocked = false;
+        setAppUnlocked(false);
+        void lockAdminModeAction();
+      }
+    });
+    return () => {
+      listener.remove();
+      if (expiryTimer.current) clearTimeout(expiryTimer.current);
+    };
+  }, [lockAdminModeAction]);
+
+  const requireAccess = useCallback((ownerOnly = false) => {
+    const current = session.current;
+    if (!current.unlocked || background.current || current.role === 'member' ||
+        Date.now() >= current.expiresAt || (ownerOnly && current.role !== 'super_admin')) {
+      throw new Error('Unlock the required local administrator role to continue.');
+    }
+  }, []);
+
+  const setRole = useCallback((role: AccessLevel) => {
+    const limit = 10 * 60 * 1000;
+    Object.assign(session.current, { role, expiresAt: Date.now() + limit });
+    setSessionRole(role);
+    if (expiryTimer.current) clearTimeout(expiryTimer.current);
+    expiryTimer.current = setTimeout(() => void lockAdminModeAction(), limit);
+  }, [lockAdminModeAction]);
 
   const refresh = useCallback(async () => {
-    const [s, mem, mtg, mc, sc, sp, ln, lr, pinSet, superPinSet, bioOk] = await Promise.all([
-      repo.getSettings(),
-      repo.listMembers(),
-      repo.listMeetings(),
-      repo.listMeetingContributions(),
-      repo.listSolidarityContributions(),
-      repo.listSolidarityPayouts(),
-      repo.listLoans(),
-      repo.listLoanRepayments(),
-      security.hasBureauPin(),
-      security.hasSuperAdminPin(),
-      security.canUseBiometrics(),
+    if (!session.current.unlocked) return;
+    const [s, mem, mtg, mc, sc, sp, ln, lr, pinSet, ownerSet] = await Promise.all([
+      repo.getSettings(), repo.listMembers(), repo.listMeetings(),
+      repo.listMeetingContributions(), repo.listSolidarityContributions(),
+      repo.listSolidarityPayouts(), repo.listLoans(), repo.listLoanRepayments(),
+      security.hasBureauPin(), security.hasSuperAdminPin(),
     ]);
-    setSettings(s);
+    const canEnroll = !ownerSet && !pinSet && await repo.canEnrollLocalOwner();
+    if (!session.current.unlocked) return;
+    setOwnerEnrollmentAllowed(canEnroll);
+    setSettings({
+      ...s, currentMemberId: null, activeBureauMemberId: null, superAdminMemberId: null,
+      cloudGroupId: null, cloudInviteCode: null, lastSyncedAt: null, syncRevision: 0,
+    });
     setMembers(mem);
     setMeetings(mtg);
     setMeetingContributions(mc);
     setSolidarityContributions(sc);
     setSolidarityPayouts(sp);
-    setLoans(ln);
+    setLoans(ln.map(loan => ({
+      ...loan,
+      status: calculateLoanSummary(loan, lr.filter(r => r.loanId === loan.id)).isFullyRepaid
+        ? 'repaid' : 'active',
+    })));
     setLoanRepayments(lr);
     setHasPin(pinSet);
-    setHasSuperPin(superPinSet);
-    setBiometricsAvailable(bioOk);
-    if (!ready) {
-      setAppUnlocked(!s.appLockEnabled);
-    }
-    setReady(true);
-  }, [ready]);
-
-  useEffect(() => {
-    void refresh();
-  }, [refresh]);
-
-  const applyRemoteSnapshot = useCallback(
-    async (
-      snapshot: CloudGroupSnapshot,
-      options?: { forceMemberMode?: boolean }
-    ) => {
-      if (isApplyingRemoteRef.current) return;
-      isApplyingRemoteRef.current = true;
-      try {
-        await security.importPinMaterial(snapshot.pinMaterial);
-        const current = settingsRef.current;
-        const nextAccessLevel = options?.forceMemberMode
-          ? 'member'
-          : current.accessLevel;
-        const nextActiveBureauId = options?.forceMemberMode
-          ? null
-          : current.activeBureauMemberId;
-
-        const mergedPayload: BackupPayload = {
-          ...snapshot.payload,
-          data: {
-            ...snapshot.payload.data,
-            settings: {
-              ...DEFAULT_SETTINGS,
-              ...snapshot.payload.data.settings,
-              language: current.language,
-              currentMemberId: current.currentMemberId,
-              appLockEnabled: current.appLockEnabled,
-              accessLevel: nextAccessLevel,
-              staffMode: nextAccessLevel !== 'member',
-              activeBureauMemberId: nextActiveBureauId,
-              cloudGroupId: snapshot.id,
-              cloudInviteCode: snapshot.inviteCode,
-              lastSyncedAt: snapshot.updatedAt,
-              syncRevision: snapshot.revision,
-            },
-          },
-        };
-
-        await repo.replaceAllDataFromBackup(mergedPayload);
-        latestRevisionRef.current = snapshot.revision;
-
-        await rescheduleAllActiveLoans(
-          mergedPayload.data.loans,
-          mergedPayload.data.loanRepayments,
-          mergedPayload.data.members,
-          mergedPayload.data.settings.language,
-          mergedPayload.data.settings.alertDaysBefore,
-          async (loan, ids) => {
-            await repo.upsertLoan({ ...loan, notificationIds: ids });
-          },
-          {
-            staffMode: mergedPayload.data.settings.staffMode,
-            currentMemberId: mergedPayload.data.settings.currentMemberId,
-          }
-        );
-
-        await refresh();
-        setSyncStatus('synced');
-      } finally {
-        isApplyingRemoteRef.current = false;
-      }
-    },
-    [refresh]
-  );
-
-  const pushLocalToCloud = useCallback(async (includePins = false) => {
-    if (!cloudConfigured) return;
-    const current = settingsRef.current;
-    if (!current.cloudGroupId || current.accessLevel === 'member') return;
-
-    setSyncStatus('syncing');
-    try {
-      const payload = await repo.exportBackupPayload();
-      const pinMaterial =
-        includePins && current.accessLevel === 'super_admin'
-          ? await security.exportPinMaterial()
-          : undefined;
-      const activeMember = membersRef.current.find(
-        (m) => m.id === (current.activeBureauMemberId ?? current.currentMemberId)
-      );
-      const updatedByLabel = activeMember?.fullName ?? current.accessLevel;
-
-      const res = await cloudSync.pushCloudGroup({
-        groupId: current.cloudGroupId,
-        payload,
-        updatedByLabel,
-        pinMaterial,
-      });
-
-      latestRevisionRef.current = Math.max(latestRevisionRef.current, res.revision);
-      const updated = await repo.updateSettings({
-        lastSyncedAt: res.updatedAt,
-        syncRevision: res.revision,
-      });
-      setSettings(updated);
-      setSyncStatus('synced');
-    } catch {
-      setSyncStatus('offline');
-    }
-  }, [cloudConfigured]);
-
-  // Realtime subscription + initial pull when connected to a cloud group
-  useEffect(() => {
-    if (!ready || !cloudConfigured || !settings.cloudGroupId) {
-      return;
-    }
-
-    const groupId = settings.cloudGroupId;
-    let cancelled = false;
-
-    const pullIfNewer = async () => {
-      try {
-        setSyncStatus('syncing');
-        const snapshot = await cloudSync.pullCloudGroup(groupId);
-        if (cancelled) return;
-        if (snapshot.revision > latestRevisionRef.current) {
-          await applyRemoteSnapshot(snapshot);
-        } else {
-          setSyncStatus('synced');
-        }
-      } catch {
-        if (!cancelled) setSyncStatus('offline');
-      }
-    };
-
-    void pullIfNewer();
-
-    const unsubscribe = cloudSync.subscribeToCloudGroup(groupId, (remoteRev) => {
-      if (cancelled) return;
-      if (remoteRev > latestRevisionRef.current) {
-        void pullIfNewer();
-      }
-    });
-
-    return () => {
-      cancelled = true;
-      unsubscribe();
-    };
-  }, [ready, cloudConfigured, settings.cloudGroupId, applyRemoteSnapshot]);
+    setHasSuperPin(ownerSet);
+  }, []);
 
   const unlockAppAction = useCallback(async (): Promise<boolean> => {
-    const ok = await security.authenticateDevice(
-      translations[settings.language].settings.unlockAppTitle
-    );
-    if (ok) setAppUnlocked(true);
-    return ok;
-  }, [settings.language]);
+    if (authBusy.current || background.current) return false;
+    authBusy.current = true;
+    try {
+      const ok = await security.authenticateDevice(translations[settings.language].settings.unlockAppTitle);
+      if (!ok || background.current) return false;
+      const epoch = session.current.epoch;
+      session.current.unlocked = true;
+      await operations.current;
+      await refresh();
+      if (!credentialsRetired.current) {
+        await security.retireLegacyCredentials();
+        credentialsRetired.current = true;
+      }
+      if (!legacyCleared.current) legacyCleared.current = await clearLegacyLoanReminders();
+      if (!session.current.unlocked || session.current.epoch !== epoch) return false;
+      setReady(true);
+      setAppUnlocked(true);
+      return true;
+    } catch {
+      session.current.unlocked = false;
+      setStartupError(true);
+      return false;
+    } finally {
+      authBusy.current = false;
+    }
+  }, [refresh, settings.language]);
 
   const setupSuperAdminPinAction = useCallback(async (pin: string) => {
-    await security.setSuperAdminPin(pin);
-    setHasSuperPin(true);
-    const next = await repo.updateSettings({
-      accessLevel: 'super_admin',
-      staffMode: true,
-      activeBureauMemberId: null,
-    });
-    setSettings(next);
-    void pushLocalToCloud(true);
-  }, [pushLocalToCloud]);
+    if (!session.current.unlocked || enrollmentBusy.current || !security.isValidNewPin(pin)) {
+      throw new Error('Unlock the device and choose an 8–12 digit PIN.');
+    }
+    enrollmentBusy.current = true;
+    try {
+      const epoch = session.current.epoch;
+      if (await security.hasSuperAdminPin()) requireAccess(true);
+      else if (await security.hasBureauPin() || !(await repo.canEnrollLocalOwner())) {
+        throw new Error('Owner enrollment is unavailable for an existing ledger.');
+      }
+      if (!session.current.unlocked || session.current.epoch !== epoch) {
+        throw new Error('Local session changed. Unlock and try again.');
+      }
+      // Initial enrollment is a deliberate action on the OS-authenticated steward device.
+      // No legacy cloud PIN or locally selected identity is trusted.
+      await security.setSuperAdminPin(pin);
+      await repo.markLocalOwnerEnrolled();
+      setOwnerEnrollmentAllowed(false);
+      setHasSuperPin(true);
+      if (session.current.unlocked && session.current.epoch === epoch) setRole('super_admin');
+    } finally {
+      enrollmentBusy.current = false;
+    }
+  }, [requireAccess, setRole]);
 
   const setupBureauPinAction = useCallback(async (pin: string) => {
+    requireAccess(true);
     await security.setBureauPin(pin);
     setHasPin(true);
-    void pushLocalToCloud(true);
-  }, [pushLocalToCloud]);
+  }, [requireAccess]);
 
-  const unlockSuperAdminWithPinAction = useCallback(async (pin: string): Promise<boolean> => {
-    const ok = await security.verifySuperAdminPin(pin);
-    if (ok) {
-      const next = await repo.updateSettings({
-        accessLevel: 'super_admin',
-        staffMode: true,
-        activeBureauMemberId: null,
-      });
-      setSettings(next);
-      if (cloudConfigured && next.cloudGroupId) {
-        const pins = await security.exportPinMaterial();
-        void cloudSync
-          .syncDeviceAccessLevel({
-            groupId: next.cloudGroupId,
-            accessLevel: 'super_admin',
-            memberId: next.currentMemberId,
-            pinHash: pins.superAdminPinHash,
-          })
-          .catch(() => {});
-      }
-    }
-    return ok;
-  }, [cloudConfigured]);
+  const unlockAs = useCallback(async (role: 'super_admin' | 'bureau_admin', pin: string) => {
+    const epoch = session.current.epoch;
+    if (!session.current.unlocked) return false;
+    const ok = role === 'super_admin'
+      ? await security.verifySuperAdminPin(pin)
+      : await security.verifyBureauPin(pin);
+    if (!ok || !session.current.unlocked || session.current.epoch !== epoch ||
+        background.current) return false;
+    setRole(role);
+    return true;
+  }, [setRole]);
 
-  const unlockSuperAdminWithBiometricsAction = useCallback(async (): Promise<boolean> => {
-    const ok = await security.authenticateDevice(
-      translations[settings.language].bureau.unlockSuperAdmin
-    );
-    if (ok) {
-      const next = await repo.updateSettings({
-        accessLevel: 'super_admin',
-        staffMode: true,
-        activeBureauMemberId: null,
-      });
-      setSettings(next);
-      if (cloudConfigured && next.cloudGroupId) {
-        const pins = await security.exportPinMaterial();
-        void cloudSync
-          .syncDeviceAccessLevel({
-            groupId: next.cloudGroupId,
-            accessLevel: 'super_admin',
-            memberId: next.currentMemberId,
-            pinHash: pins.superAdminPinHash,
-          })
-          .catch(() => {});
-      }
-    }
-    return ok;
-  }, [settings.language, cloudConfigured]);
-
+  const unlockSuperAdminWithPinAction = useCallback(
+    (pin: string) => unlockAs('super_admin', pin), [unlockAs]);
   const unlockBureauAdminWithPinAction = useCallback(
-    async (memberId: string, pin: string): Promise<boolean> => {
-      const eligible = getEligibleBureauMembers(members, settings.eligibleAdminRoles);
-      if (!eligible.some((m) => m.id === memberId)) {
-        return false;
-      }
-      const ok = await security.verifyBureauPin(pin);
-      if (ok) {
-        const next = await repo.updateSettings({
-          accessLevel: 'bureau_admin',
-          staffMode: true,
-          activeBureauMemberId: memberId,
-        });
-        setSettings(next);
-        if (cloudConfigured && next.cloudGroupId) {
-          const pins = await security.exportPinMaterial();
-          void cloudSync
-            .syncDeviceAccessLevel({
-              groupId: next.cloudGroupId,
-              accessLevel: 'bureau_admin',
-              memberId,
-              pinHash: pins.bureauAdminPinHash,
-            })
-            .catch(() => {});
-        }
-      }
-      return ok;
-    },
-    [members, settings.eligibleAdminRoles, cloudConfigured]
-  );
-
-  const lockAdminModeAction = useCallback(async () => {
-    const next = await repo.updateSettings({
-      accessLevel: 'member',
-      staffMode: false,
-      activeBureauMemberId: null,
-    });
-    setSettings(next);
-    if (cloudConfigured && next.cloudGroupId) {
-      void cloudSync
-        .syncDeviceAccessLevel({
-          groupId: next.cloudGroupId,
-          accessLevel: 'member',
-          memberId: next.currentMemberId,
-        })
-        .catch(() => {});
-    }
-  }, [cloudConfigured]);
+    (pin: string) => unlockAs('bureau_admin', pin), [unlockAs]);
 
   const toggleEligibleAdminRoleAction = useCallback(
     async (role: MemberRole) => {
+      requireAccess(true);
       const currentRoles = settings.eligibleAdminRoles;
       const exists = currentRoles.includes(role);
       const nextRoles = exists
@@ -462,66 +319,47 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
         : [...currentRoles, role];
       const next = await repo.updateSettings({ eligibleAdminRoles: nextRoles });
       setSettings(next);
-      void pushLocalToCloud();
     },
-    [settings.eligibleAdminRoles, pushLocalToCloud]
+    [requireAccess, settings.eligibleAdminRoles]
   );
 
   const assignRoleToMemberAction = useCallback(
     async (memberId: string, role: MemberRole) => {
+      requireAccess(true);
       const target = members.find((m) => m.id === memberId);
       if (!target) return;
       await repo.upsertMember({ ...target, role });
       await refresh();
-      void pushLocalToCloud();
     },
-    [members, refresh, pushLocalToCloud]
+    [requireAccess, members, refresh]
   );
 
   const updateSettingsAction = useCallback(
     async (patch: Partial<AppSettings>) => {
-      const prevMemberId = settings.currentMemberId;
-      const next = await repo.updateSettings(patch);
-      setSettings(next);
-      // If the user changed "My Profile" on this phone, re-sync local borrower/staff loan alerts
-      if (patch.currentMemberId !== undefined && patch.currentMemberId !== prevMemberId) {
-        await rescheduleAllActiveLoans(
-          loans,
-          loanRepayments,
-          members,
-          next.language,
-          next.alertDaysBefore,
-          async (loan, ids) => {
-            await repo.upsertLoan({ ...loan, notificationIds: ids });
-          },
-          { staffMode: next.staffMode, currentMemberId: next.currentMemberId }
-        );
-        await refresh();
+      const localKeys = new Set(['language']);
+      const governanceKeys = new Set([
+        'groupName', 'monthlySavingsCents', 'foodFeeCents', 'annualSolidarityCents',
+        'loanRatePerPeriod', 'loanPeriodMonths', 'recipientPaysSavings', 'recipientPaysFood',
+        'alertDaysBefore', 'targetMemberCount', 'seasonName', 'seasonLaunched',
+      ]);
+      for (const k of Object.keys(patch)) {
+        if (governanceKeys.has(k)) requireAccess(true);
+        else if (!localKeys.has(k) || !session.current.unlocked) throw new Error('Settings change unavailable.');
       }
-      // Push shared group rule changes to cloud (skip local-only preference patches)
-      const isSharedRulePatch =
-        patch.groupName !== undefined ||
-        patch.monthlySavingsCents !== undefined ||
-        patch.foodFeeCents !== undefined ||
-        patch.annualSolidarityCents !== undefined ||
-        patch.loanRatePerPeriod !== undefined ||
-        patch.loanPeriodMonths !== undefined ||
-        patch.recipientPaysSavings !== undefined ||
-        patch.recipientPaysFood !== undefined ||
-        patch.alertDaysBefore !== undefined ||
-        patch.targetMemberCount !== undefined ||
-        patch.seasonName !== undefined ||
-        patch.seasonLaunched !== undefined ||
-        patch.eligibleAdminRoles !== undefined;
-      if (isSharedRulePatch) {
-        void pushLocalToCloud();
+      if (patch.language !== undefined && patch.language !== 'fr' && patch.language !== 'en') {
+        throw new Error('Unsupported language.');
       }
+      requireValidInput(ledgerInput.governance, patch);
+      await repo.updateSettings(patch);
+      await refresh();
     },
-    [settings.currentMemberId, loans, loanRepayments, members, refresh, pushLocalToCloud]
+    [refresh, requireAccess]
   );
 
   const saveMemberAction = useCallback(
     async (input: Omit<Member, 'id' | 'createdAt'> & { id?: string; createdAt?: string }) => {
+      requireAccess(true);
+      requireValidInput(ledgerInput.member, input);
       const member: Member = {
         id: input.id ?? createId('m'),
         fullName: input.fullName,
@@ -536,25 +374,25 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
       };
       await repo.upsertMember(member);
       await refresh();
-      void pushLocalToCloud();
     },
-    [refresh, pushLocalToCloud]
+    [requireAccess, refresh]
   );
 
   const removeMemberAction = useCallback(
     async (id: string) => {
+      requireAccess(true);
       await repo.deleteMember(id);
       if (settings.currentMemberId === id) {
         await repo.updateSettings({ currentMemberId: null });
       }
       await refresh();
-      void pushLocalToCloud();
     },
-    [settings.currentMemberId, refresh, pushLocalToCloud]
+    [requireAccess, settings.currentMemberId, refresh]
   );
 
   const anonymizeMemberAction = useCallback(
     async (id: string) => {
+      requireAccess(true);
       const target = members.find((m) => m.id === id);
       const label = `${translations[settings.language].common.formerMember} #${
         target?.rotationOrder ?? ''
@@ -564,9 +402,8 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
         await repo.updateSettings({ currentMemberId: null });
       }
       await refresh();
-      void pushLocalToCloud();
     },
-    [members, settings.language, settings.currentMemberId, refresh, pushLocalToCloud]
+    [requireAccess, members, settings.language, settings.currentMemberId, refresh]
   );
 
   const createMeetingAction = useCallback(
@@ -576,6 +413,8 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
       recipientMemberId: string | null;
       notes: string;
     }): Promise<Meeting> => {
+      requireAccess();
+      requireValidInput(ledgerInput.meeting, input);
       const meeting: Meeting = {
         id: createId('mtg'),
         title: input.title,
@@ -592,28 +431,32 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
       };
       await repo.upsertMeeting(meeting);
       await refresh();
-      void pushLocalToCloud();
-      return meeting;
+        return meeting;
     },
-    [settings, refresh, pushLocalToCloud]
+    [requireAccess, settings, refresh]
   );
 
   const updateMeetingAction = useCallback(
     async (meeting: Meeting) => {
-      await repo.upsertMeeting(meeting);
+      requireAccess();
+      const prior = meetings.find(m => m.id === meeting.id);
+      if (!prior) throw new Error('Meeting not found.');
+      requireValidInput(ledgerInput.potDate, meeting.potPaidOutAt);
+      await repo.upsertMeeting({
+        ...prior, potPaidOut: meeting.potPaidOut, potPaidOutAt: meeting.potPaidOutAt,
+      });
       await refresh();
-      void pushLocalToCloud();
     },
-    [refresh, pushLocalToCloud]
+    [requireAccess, refresh, meetings]
   );
 
   const removeMeetingAction = useCallback(
     async (id: string) => {
+      requireAccess(true);
       await repo.deleteMeeting(id);
       await refresh();
-      void pushLocalToCloud();
     },
-    [refresh, pushLocalToCloud]
+    [requireAccess, refresh]
   );
 
   const saveMeetingContributionAction = useCallback(
@@ -626,6 +469,8 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
       note?: string;
       splitDetails?: SplitContributor[];
     }) => {
+      requireAccess();
+      requireValidInput(ledgerInput.contribution, input);
       const existing = meetingContributions.find(
         (c) => c.meetingId === input.meetingId && c.memberId === input.memberId
       );
@@ -645,12 +490,11 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
         foodPaidCents: input.foodPaidCents,
         paidAt: hasPayment ? resolvedPaidAt : null,
         note: input.note ?? existing?.note ?? '',
-        splitDetails: input.splitDetails ?? existing?.splitDetails ?? [],
+        splitDetails: input.splitDetails ?? (existing?.savingsPaidCents === input.savingsPaidCents ? existing.splitDetails : []),
       });
       await refresh();
-      void pushLocalToCloud();
     },
-    [meetingContributions, refresh, pushLocalToCloud]
+    [requireAccess, meetingContributions, refresh]
   );
 
   const addSolidarityPaymentAction = useCallback(
@@ -661,6 +505,8 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
       paidAt: string;
       note: string;
     }) => {
+      requireAccess();
+      requireValidInput(ledgerInput.solidarityPayment, input);
       await repo.addSolidarityContribution({
         id: createId('sc'),
         year: input.year,
@@ -670,18 +516,17 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
         note: input.note,
       });
       await refresh();
-      void pushLocalToCloud();
     },
-    [refresh, pushLocalToCloud]
+    [requireAccess, refresh]
   );
 
   const removeSolidarityPaymentAction = useCallback(
     async (id: string) => {
+      requireAccess(true);
       await repo.deleteSolidarityContribution(id);
       await refresh();
-      void pushLocalToCloud();
     },
-    [refresh, pushLocalToCloud]
+    [requireAccess, refresh]
   );
 
   const addSolidarityPayoutAction = useCallback(
@@ -691,6 +536,8 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
       payoutDate: string;
       reason: string;
     }) => {
+      requireAccess();
+      requireValidInput(ledgerInput.solidarityPayout, input);
       await repo.addSolidarityPayout({
         id: createId('sp'),
         memberId: input.memberId,
@@ -700,18 +547,17 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
         createdAt: new Date().toISOString(),
       });
       await refresh();
-      void pushLocalToCloud();
     },
-    [refresh, pushLocalToCloud]
+    [requireAccess, refresh]
   );
 
   const removeSolidarityPayoutAction = useCallback(
     async (id: string) => {
+      requireAccess(true);
       await repo.deleteSolidarityPayout(id);
       await refresh();
-      void pushLocalToCloud();
     },
-    [refresh, pushLocalToCloud]
+    [requireAccess, refresh]
   );
 
   const createLoanAction = useCallback(
@@ -722,6 +568,8 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
       plannedPeriods: number;
       notes: string;
     }): Promise<Loan> => {
+      requireAccess();
+      requireValidInput(ledgerInput.loan, input);
       const dueDate = computeLoanDueDate(
         input.startDate,
         input.plannedPeriods,
@@ -741,29 +589,14 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
         notes: input.notes,
         createdAt: new Date().toISOString(),
       };
-      const memberName =
-        members.find((m) => m.id === input.memberId)?.fullName ?? 'Member';
-      const currentMember = members.find((m) => m.id === settings.currentMemberId);
-      const isStaff = settings.staffMode || isBureauRole(currentMember?.role);
-      const audience =
-        settings.currentMemberId === input.memberId && !isStaff
-          ? 'borrower'
-          : 'staff';
-
       loan.notificationIds = await scheduleLoanReminders(
-        loan,
-        [],
-        memberName,
-        settings.language,
-        settings.alertDaysBefore,
-        audience
+        loan, [], settings.language, settings.alertDaysBefore, true
       );
       await repo.upsertLoan(loan);
       await refresh();
-      void pushLocalToCloud();
-      return loan;
+        return loan;
     },
-    [members, settings, refresh, pushLocalToCloud]
+    [requireAccess, members, settings, refresh]
   );
 
   const syncLoanStatusAndAlerts = useCallback(
@@ -772,9 +605,6 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
       if (!loan) return;
       const reps = await repo.listLoanRepayments(loanId);
       const summary = calculateLoanSummary(loan, reps);
-      const memberName =
-        members.find((m) => m.id === loan.memberId)?.fullName ?? 'Member';
-
       await cancelLoanReminders(loan.notificationIds);
 
       if (summary.isFullyRepaid) {
@@ -784,20 +614,8 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
           notificationIds: [],
         });
       } else {
-        const currentMember = members.find((m) => m.id === settings.currentMemberId);
-        const isStaff = settings.staffMode || isBureauRole(currentMember?.role);
-        const audience =
-          settings.currentMemberId === loan.memberId && !isStaff
-            ? 'borrower'
-            : 'staff';
-
         const nextIds = await scheduleLoanReminders(
-          { ...loan, status: 'active' },
-          reps,
-          memberName,
-          settings.language,
-          settings.alertDaysBefore,
-          audience
+          { ...loan, status: 'active' }, reps, settings.language, settings.alertDaysBefore, true
         );
         await repo.upsertLoan({
           ...loan,
@@ -816,6 +634,12 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
       paidAt: string;
       note: string;
     }) => {
+      requireAccess();
+      requireValidInput(ledgerInput.repayment, input);
+      const loan = loans.find(l => l.id === input.loanId);
+      if (!loan || input.paidAt < loan.startDate || input.paidAt > todayIsoDate()) {
+        throw new Error('Choose a valid repayment date.');
+      }
       await repo.addLoanRepayment({
         id: createId('lr'),
         loanId: input.loanId,
@@ -825,212 +649,96 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
       });
       await syncLoanStatusAndAlerts(input.loanId);
       await refresh();
-      void pushLocalToCloud();
     },
-    [syncLoanStatusAndAlerts, refresh, pushLocalToCloud]
+    [requireAccess, syncLoanStatusAndAlerts, refresh, loans]
   );
 
   const removeLoanRepaymentAction = useCallback(
     async (id: string, loanId: string) => {
+      requireAccess(true);
+      if (!loanRepayments.some(r => r.id === id && r.loanId === loanId)) throw new Error('Repayment not found.');
       await repo.deleteLoanRepayment(id);
       await syncLoanStatusAndAlerts(loanId);
       await refresh();
-      void pushLocalToCloud();
     },
-    [syncLoanStatusAndAlerts, refresh, pushLocalToCloud]
+    [requireAccess, syncLoanStatusAndAlerts, refresh, loanRepayments]
   );
 
   const removeLoanAction = useCallback(
     async (loan: Loan) => {
+      requireAccess(true);
       await cancelLoanReminders(loan.notificationIds);
       await repo.deleteLoan(loan.id);
       await refresh();
-      void pushLocalToCloud();
     },
-    [refresh, pushLocalToCloud]
+    [requireAccess, refresh]
   );
 
   const exportBackupAction = useCallback(async () => {
+    requireAccess(true);
     return repo.exportBackupPayload();
-  }, []);
+  }, [requireAccess]);
 
-  const importBackupAction = useCallback(
-    async (payload: BackupPayload) => {
-      // Preserve local phone identity & app lock, and default imported books to Member Mode (read-only)
-      const sanitizedPayload: BackupPayload = {
-        ...payload,
-        data: {
-          ...payload.data,
-          settings: {
-            ...payload.data.settings,
-            accessLevel: 'member',
-            staffMode: false,
-            activeBureauMemberId: null,
-            currentMemberId: settings.currentMemberId,
-            appLockEnabled: settings.appLockEnabled,
-          },
-        },
-      };
-      await repo.replaceAllDataFromBackup(sanitizedPayload);
-      await rescheduleAllActiveLoans(
-        sanitizedPayload.data.loans,
-        sanitizedPayload.data.loanRepayments,
-        sanitizedPayload.data.members,
-        sanitizedPayload.data.settings.language,
-        sanitizedPayload.data.settings.alertDaysBefore,
-        async (loan, ids) => {
-          await repo.upsertLoan({ ...loan, notificationIds: ids });
-        },
-        {
-          staffMode: false,
-          currentMemberId: settings.currentMemberId,
-        }
-      );
-      await refresh();
-    },
-    [settings.currentMemberId, settings.appLockEnabled, refresh]
-  );
-
-  const createCloudSpaceAction = useCallback(async (): Promise<string> => {
-    setSyncStatus('syncing');
+  const selectEncryptedBackup = useCallback(async () => {
+    requireAccess(true);
+    if (backupPickerBusy.current) return;
+    backupPickerBusy.current = true;
     try {
-      const [payload, pinMaterial] = await Promise.all([
-        repo.exportBackupPayload(),
-        security.exportPinMaterial(),
-      ]);
-      const current = settingsRef.current;
-      const activeMember = membersRef.current.find(
-        (m) => m.id === (current.activeBureauMemberId ?? current.currentMemberId)
-      );
-      const snapshot = await cloudSync.createCloudGroup({
-        groupName: current.groupName,
-        payload,
-        pinMaterial,
-        updatedByLabel: activeMember?.fullName ?? 'Super Admin',
-      });
-      latestRevisionRef.current = snapshot.revision;
-      const updated = await repo.updateSettings({
-        cloudGroupId: snapshot.id,
-        cloudInviteCode: snapshot.inviteCode,
-        lastSyncedAt: snapshot.updatedAt,
-        syncRevision: snapshot.revision,
-      });
-      setSettings(updated);
-      setSyncStatus('synced');
-      return snapshot.inviteCode;
-    } catch (err) {
-      setSyncStatus('error');
-      throw err;
+      const result = await pickAndValidateBackupFile();
+      if (result.status === 'error') throw new Error(result.message);
+      if (result.status === 'encrypted') setPendingEncryptedBackup(result.rawJson);
+    } finally {
+      backupPickerBusy.current = false;
     }
-  }, []);
+  }, [requireAccess]);
 
-  const joinCloudSpaceAction = useCallback(
-    async (inviteCode: string): Promise<void> => {
-      setSyncStatus('syncing');
-      try {
-        const snapshot = await cloudSync.joinCloudGroup(inviteCode);
-        await applyRemoteSnapshot(snapshot, { forceMemberMode: true });
-      } catch (err) {
-        setSyncStatus('error');
-        throw err;
-      }
-    },
-    [applyRemoteSnapshot]
-  );
-
-  const syncNowAction = useCallback(async (): Promise<void> => {
-    const current = settingsRef.current;
-    if (!cloudConfigured || !current.cloudGroupId) return;
-
-    setSyncStatus('syncing');
-    try {
-      const snapshot = await cloudSync.pullCloudGroup(current.cloudGroupId);
-      if (snapshot.revision > latestRevisionRef.current) {
-        await applyRemoteSnapshot(snapshot);
-      } else if (current.accessLevel !== 'member') {
-        await pushLocalToCloud(current.accessLevel === 'super_admin');
-      } else {
-        const updated = await repo.updateSettings({
-          lastSyncedAt: new Date().toISOString(),
-        });
-        setSettings(updated);
-        setSyncStatus('synced');
-      }
-    } catch (err) {
-      setSyncStatus('offline');
-      throw err;
-    }
-  }, [cloudConfigured, applyRemoteSnapshot, pushLocalToCloud]);
-
-  const disconnectCloudSpaceAction = useCallback(async (): Promise<void> => {
-    const updated = await repo.updateSettings({
-      cloudGroupId: null,
-      cloudInviteCode: null,
-      lastSyncedAt: null,
-      syncRevision: 0,
-    });
-    latestRevisionRef.current = 0;
-    setSettings(updated);
-    setSyncStatus('idle');
-  }, []);
-
-  const loadSampleDataAction = useCallback(async () => {
-    const sample = buildSampleBackupPayload();
-    sample.data.settings.language = settings.language;
-    sample.data.settings.accessLevel = settings.accessLevel;
-    sample.data.settings.staffMode = settings.accessLevel !== 'member';
-    sample.data.settings.activeBureauMemberId = settings.activeBureauMemberId;
-    sample.data.settings.superAdminMemberId = settings.superAdminMemberId;
-    sample.data.settings.eligibleAdminRoles = settings.eligibleAdminRoles;
-    sample.data.settings.cloudGroupId = settings.cloudGroupId;
-    sample.data.settings.cloudInviteCode = settings.cloudInviteCode;
-    sample.data.settings.lastSyncedAt = settings.lastSyncedAt;
-    sample.data.settings.syncRevision = settings.syncRevision;
-    await repo.replaceAllDataFromBackup(sample);
+  const importBackupAction = useCallback(async (payload: BackupPayload) => {
+    requireAccess(true);
+    const checked = validateBackupJson(JSON.stringify(payload));
+    if (!checked.ok) throw new Error(checked.error);
+    await security.revokeBureauPin();
+    setHasPin(false);
+    await repo.replaceAllDataFromBackup(checked.payload);
+    setPendingEncryptedBackup(null);
     await rescheduleAllActiveLoans(
-      sample.data.loans,
-      sample.data.loanRepayments,
-      sample.data.members,
-      sample.data.settings.language,
-      sample.data.settings.alertDaysBefore,
-      async (loan, ids) => {
-        await repo.upsertLoan({ ...loan, notificationIds: ids });
-      },
-      {
-        staffMode: settings.staffMode,
-        currentMemberId: settings.currentMemberId,
-      }
+      checked.payload.data.loans, checked.payload.data.loanRepayments,
+      checked.payload.data.settings.language, checked.payload.data.settings.alertDaysBefore,
+      async (loan, ids) => { await repo.upsertLoan({ ...loan, notificationIds: ids }); }, true
     );
     await refresh();
-    void pushLocalToCloud();
-  }, [
-    settings.language,
-    settings.accessLevel,
-    settings.staffMode,
-    settings.activeBureauMemberId,
-    settings.superAdminMemberId,
-    settings.eligibleAdminRoles,
-    settings.cloudGroupId,
-    settings.cloudInviteCode,
-    settings.lastSyncedAt,
-    settings.syncRevision,
-    settings.currentMemberId,
-    refresh,
-    pushLocalToCloud,
-  ]);
+    setBookVersion(value => value + 1);
+  }, [refresh, requireAccess]);
+
+  const loadSampleDataAction = useCallback(async () => {
+    requireAccess(true);
+    const sample = buildSampleBackupPayload();
+    sample.data.settings.language = settings.language;
+    sample.data.settings.accessLevel = 'member';
+    sample.data.settings.staffMode = false;
+    sample.data.settings.appLockEnabled = true;
+    await security.revokeBureauPin();
+    setHasPin(false);
+    await repo.replaceAllDataFromBackup(sample);
+    await rescheduleAllActiveLoans([], [], settings.language, 7, async () => {}, false);
+    await refresh();
+    setBookVersion(value => value + 1);
+  }, [settings.language, refresh, requireAccess]);
 
   const resetAllDataAction = useCallback(async () => {
+    requireAccess(true);
     for (const l of loans) {
       await cancelLoanReminders(l.notificationIds);
     }
+    await security.revokeBureauPin();
+    setHasPin(false);
     await repo.resetAllData();
     await refresh();
-    void pushLocalToCloud();
-  }, [loans, refresh, pushLocalToCloud]);
+    setBookVersion(value => value + 1);
+  }, [loans, refresh, requireAccess]);
 
   const permissions = useMemo(
-    () => getPermissions(settings.accessLevel),
-    [settings.accessLevel]
+    () => getPermissions(sessionRole),
+    [sessionRole]
   );
 
   const value: BookContextValue = {
@@ -1038,55 +746,51 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
     appUnlocked,
     hasPin,
     hasSuperPin,
-    biometricsAvailable,
-    cloudConfigured,
-    syncStatus,
-    settings,
+    ownerEnrollmentAllowed,
+    bookVersion,
+    pendingEncryptedBackup: permissions.isSuperAdmin ? pendingEncryptedBackup : null,
+    selectEncryptedBackup,
+    clearPendingBackup: () => setPendingEncryptedBackup(null),
+    startupError,
+    settings: { ...(permissions.isAnyAdmin ? settings : { ...DEFAULT_SETTINGS, language: settings.language }), accessLevel: sessionRole, staffMode: sessionRole !== 'member', appLockEnabled: true },
     permissions,
     t: translations[settings.language],
-    members,
-    meetings,
-    meetingContributions,
-    solidarityContributions,
-    solidarityPayouts,
-    loans,
-    loanRepayments,
-    refresh,
+    members: permissions.isAnyAdmin ? members : [],
+    meetings: permissions.isAnyAdmin ? meetings : [],
+    meetingContributions: permissions.isAnyAdmin ? meetingContributions : [],
+    solidarityContributions: permissions.isAnyAdmin ? solidarityContributions : [],
+    solidarityPayouts: permissions.isAnyAdmin ? solidarityPayouts : [],
+    loans: permissions.isAnyAdmin ? loans : [],
+    loanRepayments: permissions.isAnyAdmin ? loanRepayments : [],
+    refresh: serial(refresh),
     unlockApp: unlockAppAction,
-    setupSuperAdminPin: setupSuperAdminPinAction,
-    setupBureauPin: setupBureauPinAction,
+    setupSuperAdminPin: serial(setupSuperAdminPinAction),
+    setupBureauPin: serial(setupBureauPinAction),
     unlockSuperAdminWithPin: unlockSuperAdminWithPinAction,
-    unlockSuperAdminWithBiometrics: unlockSuperAdminWithBiometricsAction,
     unlockBureauAdminWithPin: unlockBureauAdminWithPinAction,
-    unlockAdminWithPin: unlockSuperAdminWithPinAction,
-    unlockAdminWithBiometrics: unlockSuperAdminWithBiometricsAction,
     lockAdminMode: lockAdminModeAction,
-    toggleEligibleAdminRole: toggleEligibleAdminRoleAction,
-    assignRoleToMember: assignRoleToMemberAction,
-    updateSettings: updateSettingsAction,
-    saveMember: saveMemberAction,
-    removeMember: removeMemberAction,
-    anonymizeMember: anonymizeMemberAction,
-    createMeeting: createMeetingAction,
-    updateMeeting: updateMeetingAction,
-    removeMeeting: removeMeetingAction,
-    saveMeetingContribution: saveMeetingContributionAction,
-    addSolidarityPayment: addSolidarityPaymentAction,
-    removeSolidarityPayment: removeSolidarityPaymentAction,
-    addSolidarityPayout: addSolidarityPayoutAction,
-    removeSolidarityPayout: removeSolidarityPayoutAction,
-    createLoan: createLoanAction,
-    addLoanRepayment: addLoanRepaymentAction,
-    removeLoanRepayment: removeLoanRepaymentAction,
-    removeLoan: removeLoanAction,
-    exportBackup: exportBackupAction,
-    importBackup: importBackupAction,
-    createCloudSpace: createCloudSpaceAction,
-    joinCloudSpace: joinCloudSpaceAction,
-    syncNow: syncNowAction,
-    disconnectCloudSpace: disconnectCloudSpaceAction,
-    loadSampleData: loadSampleDataAction,
-    resetAllData: resetAllDataAction,
+    toggleEligibleAdminRole: serial(toggleEligibleAdminRoleAction),
+    assignRoleToMember: serial(assignRoleToMemberAction),
+    updateSettings: serial(updateSettingsAction),
+    saveMember: serial(saveMemberAction),
+    removeMember: serial(removeMemberAction),
+    anonymizeMember: serial(anonymizeMemberAction),
+    createMeeting: serial(createMeetingAction),
+    updateMeeting: serial(updateMeetingAction),
+    removeMeeting: serial(removeMeetingAction),
+    saveMeetingContribution: serial(saveMeetingContributionAction),
+    addSolidarityPayment: serial(addSolidarityPaymentAction),
+    removeSolidarityPayment: serial(removeSolidarityPaymentAction),
+    addSolidarityPayout: serial(addSolidarityPayoutAction),
+    removeSolidarityPayout: serial(removeSolidarityPayoutAction),
+    createLoan: serial(createLoanAction),
+    addLoanRepayment: serial(addLoanRepaymentAction),
+    removeLoanRepayment: serial(removeLoanRepaymentAction),
+    removeLoan: serial(removeLoanAction),
+    exportBackup: serial(exportBackupAction),
+    importBackup: serial(importBackupAction),
+    loadSampleData: serial(loadSampleDataAction),
+    resetAllData: serial(resetAllDataAction),
   };
 
   return <BookContext.Provider value={value}>{children}</BookContext.Provider>;

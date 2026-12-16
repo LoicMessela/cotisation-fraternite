@@ -53,7 +53,7 @@ describe('permissions', () => {
     expect(p.canManageMeetings).toBe(true);
     expect(p.canManageSolidarity).toBe(true);
     expect(p.canManageLoans).toBe(true);
-    expect(p.canExportBackup).toBe(true);
+    expect(p.canExportBackup).toBe(false);
 
     expect(p.isSuperAdmin).toBe(false);
     expect(p.canManageBureau).toBe(false);

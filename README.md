@@ -1,36 +1,39 @@
-# MeetingBook
+# Cotisation Fraternité (MeetingBook)
 
-Offline-first Android ledger app built with **Expo (React Native)**, **TypeScript**, and **SQLite** for managing a rotating savings & credit meeting (12–14 members).
+A private, device-local Expo ledger for contributions, meetings, solidarity payments and loans.
 
-## Features
-- **100% On-Device Storage**: Powered by `expo-sqlite` (WAL mode) — works completely offline with no cloud server.
-- **Monthly Meeting Ledger**: Track 500 € monthly savings (e.g., 14 × 500 € = 7,000 € pot), 10 € food contributions, partial payments, pot payout confirmation, and member rotation order.
-- **Bereavement / Solidarity Pocket**: Track 250 € annual fees (including partial installments), log bereavement support disbursements, and monitor the live pocket balance.
-- **Member Loans & On-Device Alerts**: Simple interest calculator (`5%` every `2 months`), live repayment simulator, partial repayment tracking, and automatic local Android notifications (7 days before, 1 day before, and on the due date).
-- **WhatsApp, PDF & JSON Backup Sharing**: Share meeting summaries to WhatsApp, export printable PDF reports, and export/import a `.json` book file so members can view records on their own phones (with a Read-Only Member Mode toggle).
-- **Bilingual UI**: Instant English / Français toggle in Settings.
+**This hardening release is offline only.** Cloud sync, invitations, device role
+sync and web ledger access are disabled. Installing it does **not** disable a
+previously deployed Supabase project. Follow the
+[legacy cloud quarantine runbook](docs/cloud-security.md) if one exists.
 
-## Getting Started
+## Native setup
 
-```bash
-cd C:\Users\User\Documents\meeting-book-app
-npm install
-npm run start
-```
+Use Node.js 24 and run `npm ci`. Build an installable native app with your trusted
+Android or iOS build environment. For local development, use `npm run android`
+or `npm run ios`. **Do not use Expo Go for the ledger:** it does not contain
+this project's SQLCipher configuration. Do not use the cloud project or real
+member data for developer testing.
 
-- Scan the QR code with **Expo Go** on Android, or press `a` to launch on an Android emulator.
-- Tip: Open **Settings → Load 14-Member Sample Book** to explore all features with realistic sample data.
+On a clean protected native install:
 
-## Build an Installable Android APK (EAS Build)
+1. Set a screen-lock code on the device. Unlock the app using the device prompt.
+2. On the trusted custodian's device, explicitly set a fresh 8–12 digit owner
+   PIN. The ledger is hidden until the owner or an authorized local bureau role
+   is unlocked. Roles are local, not verified member identities.
+3. Re-enter the PIN when the admin session expires or the app is backgrounded.
+   Use an owner-only encrypted backup to back up or restore the book.
+4. Sign out of the admin view when passing a device to someone else. Use a
+   dedicated device; the bureau PIN grants access to the entire local ledger.
+   Replacing or resetting the book invalidates the device's bureau PIN.
 
-```bash
-npx eas-cli@latest login
-npx eas-cli@latest build --platform android --profile preview
-```
+`npm run typecheck`, `npm test` and `npm audit` are safe on synthetic/local
+inputs. The security workflow also runs the isolation SQL checks against a
+disposable in-memory database.
 
-## Verification Commands
+## Existing ledgers: do not upgrade in place yet
 
-```bash
-npm test          # Run Vitest financial & backup unit tests
-npm run typecheck # Run TypeScript strict typecheck
-```
+The new app preserves a legacy plaintext database and refuses to replace it
+with an empty encrypted book. It does not automatically migrate plaintext data
+or read a device's old cloud snapshot. Do not uninstall the old release or clear
+its data. See [local migration and release gates](docs/local-security.md).

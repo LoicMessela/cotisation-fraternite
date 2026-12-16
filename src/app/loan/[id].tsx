@@ -139,13 +139,18 @@ export default function LoanDetailScreen() {
       Alert.alert(t.loans.recordRepayment, t.common.invalidAmount);
       return;
     }
-    await addLoanRepayment({
-      loanId: loan.id,
-      amountCents: cents,
-      paidAt: repayDate.trim() || todayIsoDate(),
-      note: repayNote.trim(),
-    });
-    setRepayModalVisible(false);
+    try {
+      await addLoanRepayment({
+        loanId: loan.id,
+        amountCents: cents,
+        paidAt: repayDate.trim() || todayIsoDate(),
+        note: repayNote.trim(),
+      });
+      setRepayModalVisible(false);
+    } catch {
+      Alert.alert(t.loans.recordRepayment,
+        lang === 'fr' ? 'Vérifiez la date, le montant et votre accès.' : 'Check the date, amount and your access.');
+    }
   };
 
   const handleDeleteLoan = () => {
@@ -266,7 +271,7 @@ export default function LoanDetailScreen() {
           />
         ) : null}
 
-        {!summary.isFullyRepaid ? (
+        {permissions.isAnyAdmin && !summary.isFullyRepaid ? (
           <View style={{ marginTop: spacing.md }}>
             <SectionHeader title={t.loans.sendAlertTitle} />
             <View style={{ gap: spacing.sm }}>

@@ -43,7 +43,7 @@ export function getPermissions(accessLevel: AccessLevel): Permissions {
     canManageMeetings: isAnyAdmin,
     canManageSolidarity: isAnyAdmin,
     canManageLoans: isAnyAdmin,
-    canExportBackup: isAnyAdmin,
+    canExportBackup: isSuperAdmin,
     isAnyAdmin,
 
     isSuperAdmin,

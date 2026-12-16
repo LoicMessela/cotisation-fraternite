@@ -1,5 +1,8 @@
 import type { Language } from './types';
 
+// Shared with the backup validator. Leave room for aggregate balances and interest.
+export const MAX_AMOUNT_CENTS = 100_000_000_000;
+
 /**
  * Formats integer cents into a clean Euro string (e.g., 700000 -> "7,000 €" or "7 000 €").
  * Shows decimals only when cents are non-zero (e.g., 5025 -> "50.25 €").
@@ -20,12 +23,15 @@ export function formatEur(cents: number, lang: Language = 'en'): string {
  * Returns null if invalid or negative.
  */
 export function parseEurToCents(input: string): number | null {
-  const cleaned = input.trim().replace(/\s+/g, '').replace(',', '.');
-  if (!cleaned) return null;
-  if (!/^\d+(\.\d{1,2})?$/.test(cleaned)) return null;
-  const value = Number(cleaned);
-  if (!Number.isFinite(value) || value < 0) return null;
-  return Math.round(value * 100);
+  const cleaned = input.trim();
+  // Accept French thousands separators, but not a stray space within a number.
+  const parts = /^(\d+|\d{1,3}(?:[ \u00a0\u202f]\d{3})+)(?:[.,](\d{1,2}))?$/.exec(cleaned);
+  if (!parts) return null;
+  const whole = parts[1].replace(/\s/g, '');
+  const fraction = (parts[2] ?? '').padEnd(2, '0');
+  // Parse integer cents directly, without floating-point multiplication.
+  const cents = Number(whole + fraction);
+  return Number.isSafeInteger(cents) && cents <= MAX_AMOUNT_CENTS ? cents : null;
 }
 
 /**

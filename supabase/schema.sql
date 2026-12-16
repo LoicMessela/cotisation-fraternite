@@ -1,378 +1,154 @@
--- Cotisation Fraternité — Supabase Cloud Sync Schema
--- Idempotent: safe to run multiple times in Supabase SQL Editor.
--- Prerequisite: Enable "Anonymous Sign-Ins" in Supabase Dashboard -> Authentication -> Providers -> Anonymous.
+-- Cotisation Fraternité / offline release. MANUAL, dedicated project only.
+-- Read docs/cloud-security.md first. This retires the legacy API, not user data.
+-- On a clean DB only an empty, inaccessible archive schema is created.
+begin;
+set local search_path = pg_catalog, pg_temp;
+set local lock_timeout = '5s';
 
-create extension if not exists pgcrypto;
-
--- 1. Groups table (stores encrypted/salted PIN hashes + canonical JSON snapshot + revision)
-create table if not exists public.groups (
-  id uuid primary key default gen_random_uuid(),
-  invite_code text unique not null,
-  group_name text not null,
-  super_admin_user_id uuid not null,
-  super_admin_pin_salt text,
-  super_admin_pin_hash text,
-  bureau_admin_pin_salt text,
-  bureau_admin_pin_hash text,
-  revision integer not null default 1,
-  payload jsonb not null,
-  updated_by_label text not null default '',
-  updated_at timestamptz not null default now()
-);
-
--- 2. Group devices table (tracks joined anonymous device sessions and their access level)
-create table if not exists public.group_devices (
-  group_id uuid not null references public.groups(id) on delete cascade,
-  user_id uuid not null,
-  member_id text,
-  access_level text not null default 'member'
-    check (access_level in ('member', 'bureau_admin', 'super_admin')),
-  joined_at timestamptz not null default now(),
-  primary key (group_id, user_id)
-);
-
--- 3. Row Level Security
-alter table public.groups enable row level security;
-alter table public.group_devices enable row level security;
-
-drop policy if exists "group_devices_select_own" on public.group_devices;
-create policy "group_devices_select_own"
-  on public.group_devices
-  for select
-  to authenticated
-  using (user_id = auth.uid());
-
-drop policy if exists "groups_select_joined" on public.groups;
-create policy "groups_select_joined"
-  on public.groups
-  for select
-  to authenticated
-  using (
-    exists (
-      select 1
-      from public.group_devices gd
-      where gd.group_id = groups.id
-        and gd.user_id = auth.uid()
-    )
-  );
-
--- 4. RPC: create_group
-create or replace function public.create_group(
-  p_invite_code text,
-  p_group_name text,
-  p_payload jsonb,
-  p_super_salt text default null,
-  p_super_hash text default null,
-  p_bureau_salt text default null,
-  p_bureau_hash text default null,
-  p_updated_by text default ''
-)
-returns jsonb
-language plpgsql
-security definer
-set search_path = public
-as $$
+do $quarantine$
 declare
-  v_uid uuid := auth.uid();
-  v_code text := upper(trim(p_invite_code));
-  v_group public.groups;
+  archive oid;
+  obj record;
+  grantee_name text;
+  relation regclass;
+  columns_expected text[];
+  routine regprocedure;
+  owner_id oid := current_user::regrole;
 begin
-  if v_uid is null then
-    raise exception 'Authentication required';
-  end if;
-
-  if v_code = '' then
-    raise exception 'Invite code is required';
-  end if;
-
-  insert into public.groups (
-    invite_code,
-    group_name,
-    super_admin_user_id,
-    super_admin_pin_salt,
-    super_admin_pin_hash,
-    bureau_admin_pin_salt,
-    bureau_admin_pin_hash,
-    revision,
-    payload,
-    updated_by_label,
-    updated_at
-  )
-  values (
-    v_code,
-    coalesce(nullif(trim(p_group_name), ''), 'Cotisation Fraternité'),
-    v_uid,
-    p_super_salt,
-    p_super_hash,
-    p_bureau_salt,
-    p_bureau_hash,
-    1,
-    p_payload,
-    coalesce(p_updated_by, ''),
-    now()
-  )
-  returning * into v_group;
-
-  insert into public.group_devices (group_id, user_id, member_id, access_level)
-  values (v_group.id, v_uid, null, 'super_admin')
-  on conflict (group_id, user_id) do update
-    set access_level = 'super_admin';
-
-  return jsonb_build_object(
-    'id', v_group.id,
-    'invite_code', v_group.invite_code,
-    'group_name', v_group.group_name,
-    'revision', v_group.revision,
-    'payload', v_group.payload,
-    'super_admin_pin_salt', v_group.super_admin_pin_salt,
-    'super_admin_pin_hash', v_group.super_admin_pin_hash,
-    'bureau_admin_pin_salt', v_group.bureau_admin_pin_salt,
-    'bureau_admin_pin_hash', v_group.bureau_admin_pin_hash,
-    'updated_by_label', v_group.updated_by_label,
-    'updated_at', v_group.updated_at,
-    'access_level', 'super_admin'
-  );
-end;
-$$;
-
--- 5. RPC: join_group_by_code
-create or replace function public.join_group_by_code(
-  p_invite_code text
-)
-returns jsonb
-language plpgsql
-security definer
-set search_path = public
-as $$
-declare
-  v_uid uuid := auth.uid();
-  v_code text := upper(trim(p_invite_code));
-  v_group public.groups;
-  v_access text;
-begin
-  if v_uid is null then
-    raise exception 'Authentication required';
-  end if;
-
-  select * into v_group
-  from public.groups
-  where invite_code = v_code;
-
-  if not found then
-    raise exception 'Group not found for invite code';
-  end if;
-
-  insert into public.group_devices (group_id, user_id, member_id, access_level)
-  values (v_group.id, v_uid, null, 'member')
-  on conflict (group_id, user_id) do nothing;
-
-  select access_level into v_access
-  from public.group_devices
-  where group_id = v_group.id and user_id = v_uid;
-
-  return jsonb_build_object(
-    'id', v_group.id,
-    'invite_code', v_group.invite_code,
-    'group_name', v_group.group_name,
-    'revision', v_group.revision,
-    'payload', v_group.payload,
-    'super_admin_pin_salt', v_group.super_admin_pin_salt,
-    'super_admin_pin_hash', v_group.super_admin_pin_hash,
-    'bureau_admin_pin_salt', v_group.bureau_admin_pin_salt,
-    'bureau_admin_pin_hash', v_group.bureau_admin_pin_hash,
-    'updated_by_label', v_group.updated_by_label,
-    'updated_at', v_group.updated_at,
-    'access_level', coalesce(v_access, 'member')
-  );
-end;
-$$;
-
--- 6. RPC: pull_group_latest
-create or replace function public.pull_group_latest(
-  p_group_id uuid
-)
-returns jsonb
-language plpgsql
-security definer
-set search_path = public
-as $$
-declare
-  v_uid uuid := auth.uid();
-  v_group public.groups;
-  v_access text;
-begin
-  if v_uid is null then
-    raise exception 'Authentication required';
-  end if;
-
-  select access_level into v_access
-  from public.group_devices
-  where group_id = p_group_id and user_id = v_uid;
-
-  if not found then
-    raise exception 'Device is not a member of this group';
-  end if;
-
-  select * into v_group
-  from public.groups
-  where id = p_group_id;
-
-  if not found then
-    raise exception 'Group not found';
-  end if;
-
-  return jsonb_build_object(
-    'id', v_group.id,
-    'invite_code', v_group.invite_code,
-    'group_name', v_group.group_name,
-    'revision', v_group.revision,
-    'payload', v_group.payload,
-    'super_admin_pin_salt', v_group.super_admin_pin_salt,
-    'super_admin_pin_hash', v_group.super_admin_pin_hash,
-    'bureau_admin_pin_salt', v_group.bureau_admin_pin_salt,
-    'bureau_admin_pin_hash', v_group.bureau_admin_pin_hash,
-    'updated_by_label', v_group.updated_by_label,
-    'updated_at', v_group.updated_at,
-    'access_level', v_access
-  );
-end;
-$$;
-
--- 7. RPC: push_group_payload
-create or replace function public.push_group_payload(
-  p_group_id uuid,
-  p_payload jsonb,
-  p_updated_by text default '',
-  p_super_salt text default null,
-  p_super_hash text default null,
-  p_bureau_salt text default null,
-  p_bureau_hash text default null
-)
-returns jsonb
-language plpgsql
-security definer
-set search_path = public
-as $$
-declare
-  v_uid uuid := auth.uid();
-  v_access text;
-  v_group public.groups;
-begin
-  if v_uid is null then
-    raise exception 'Authentication required';
-  end if;
-
-  select access_level into v_access
-  from public.group_devices
-  where group_id = p_group_id and user_id = v_uid;
-
-  if not found or v_access not in ('bureau_admin', 'super_admin') then
-    raise exception 'Admin access required to push updates';
-  end if;
-
-  update public.groups
-  set
-    payload = p_payload,
-    group_name = coalesce(nullif(p_payload->'data'->'settings'->>'groupName', ''), group_name),
-    revision = revision + 1,
-    updated_by_label = coalesce(p_updated_by, ''),
-    updated_at = now(),
-    super_admin_pin_salt = case
-      when v_access = 'super_admin' and p_super_salt is not null then p_super_salt
-      else super_admin_pin_salt
-    end,
-    super_admin_pin_hash = case
-      when v_access = 'super_admin' and p_super_hash is not null then p_super_hash
-      else super_admin_pin_hash
-    end,
-    bureau_admin_pin_salt = case
-      when v_access = 'super_admin' and p_bureau_salt is not null then p_bureau_salt
-      else bureau_admin_pin_salt
-    end,
-    bureau_admin_pin_hash = case
-      when v_access = 'super_admin' and p_bureau_hash is not null then p_bureau_hash
-      else bureau_admin_pin_hash
-    end
-  where id = p_group_id
-  returning * into v_group;
-
-  return jsonb_build_object(
-    'id', v_group.id,
-    'revision', v_group.revision,
-    'updated_at', v_group.updated_at
-  );
-end;
-$$;
-
--- 8. RPC: set_device_access_level
-create or replace function public.set_device_access_level(
-  p_group_id uuid,
-  p_access_level text,
-  p_member_id text default null,
-  p_pin_hash text default null
-)
-returns jsonb
-language plpgsql
-security definer
-set search_path = public
-as $$
-declare
-  v_uid uuid := auth.uid();
-  v_group public.groups;
-begin
-  if v_uid is null then
-    raise exception 'Authentication required';
-  end if;
-
-  if p_access_level not in ('member', 'bureau_admin', 'super_admin') then
-    raise exception 'Invalid access level';
-  end if;
-
-  select * into v_group
-  from public.groups
-  where id = p_group_id;
-
-  if not found then
-    raise exception 'Group not found';
-  end if;
-
-  if not exists (
-    select 1 from public.group_devices
-    where group_id = p_group_id and user_id = v_uid
+  archive := to_regnamespace('cotisation_archive');
+  if archive is null then
+    create schema cotisation_archive;
+    comment on schema cotisation_archive is 'Cotisation Fraternité: offline quarantine v1';
+    archive := 'cotisation_archive'::regnamespace;
+  elsif not exists (
+    select from pg_namespace where oid = archive and nspowner = owner_id
+      and obj_description(oid, 'pg_namespace') = 'Cotisation Fraternité: offline quarantine v1'
   ) then
-    raise exception 'Device is not a member of this group';
+    raise exception 'Unexpected archive or owner; no changes made';
   end if;
 
-  if p_access_level = 'super_admin' then
-    if v_group.super_admin_pin_hash is not null and v_group.super_admin_pin_hash <> coalesce(p_pin_hash, '') then
-      if v_group.super_admin_user_id <> v_uid then
-        raise exception 'Invalid Super Admin PIN verification';
-      end if;
+  -- Include grants from site-specific defaults, not just standard API roles.
+  revoke all on schema cotisation_archive from public;
+  for grantee_name in
+    select distinct pg_get_userbyid(a.grantee)
+    from pg_namespace n cross join lateral aclexplode(n.nspacl) a
+    where n.oid = archive and a.grantee not in (0, n.nspowner)
+  loop
+    execute format('revoke all on schema cotisation_archive from %I', grantee_name);
+  end loop;
+
+  for obj in
+    select c.oid, c.relname, c.relkind, c.relowner, c.relnamespace
+    from pg_class c
+    where c.relnamespace in ('public'::regnamespace, archive)
+      and c.relname in ('groups', 'group_devices')
+    order by c.relname
+  loop
+    columns_expected := case obj.relname
+      when 'groups' then array['id','invite_code','group_name','super_admin_user_id',
+        'super_admin_pin_salt','super_admin_pin_hash','bureau_admin_pin_salt',
+        'bureau_admin_pin_hash','revision','payload','updated_by_label','updated_at']
+      else array['group_id','user_id','member_id','access_level','joined_at'] end;
+    if obj.relkind <> 'r' or obj.relowner <> owner_id or not (
+      columns_expected <@ array(select attname::text from pg_attribute
+        where attrelid = obj.oid and attnum > 0 and not attisdropped)
+    ) or exists (select from pg_inherits where obj.oid in (inhrelid, inhparent)) then
+      raise exception 'Unexpected table or owner: %; review required', obj.relname;
     end if;
-  elsif p_access_level = 'bureau_admin' then
-    if v_group.bureau_admin_pin_hash is not null and v_group.bureau_admin_pin_hash <> coalesce(p_pin_hash, '') then
-      raise exception 'Invalid Bureau Admin PIN verification';
+    relation := obj.oid;
+    execute format('lock table %s in access exclusive mode', relation);
+    if exists (
+      select from pg_publication_rel r join pg_publication p on p.oid = r.prpubid
+      where r.prrelid = obj.oid and p.pubname = 'supabase_realtime'
+    ) then
+      execute format('alter publication supabase_realtime drop table only %s', relation);
     end if;
+    if obj.relnamespace <> archive then
+      execute format('alter table %s set schema cotisation_archive', relation);
+    end if;
+
+    -- The regclass keeps its OID after SET SCHEMA. Keep original policies for
+    -- recovery, but AND a deny-all rule with every permissive policy.
+    execute format('alter table %s enable row level security', relation);
+    execute format('alter table %s force row level security', relation);
+    execute format('drop policy if exists cotisation_offline on %s', relation);
+    execute format('create policy cotisation_offline on %s as restrictive
+      for all to public using (false) with check (false)', relation);
+    execute format('revoke all on table %s from public', relation);
+    for grantee_name in
+      select distinct pg_get_userbyid(a.grantee)
+      from (
+        select relacl acl from pg_class where oid = obj.oid
+        union all
+        select attacl from pg_attribute where attrelid = obj.oid
+      ) permissions cross join lateral aclexplode(permissions.acl) a
+      where a.grantee not in (0, owner_id)
+    loop
+      -- A table-level REVOKE also covers corresponding column privileges.
+      execute format('revoke all on table %s from %I', relation, grantee_name);
+    end loop;
+  end loop;
+
+  -- Only known signatures from the legacy schema. Fail on unreviewed overloads.
+  for obj in
+    select p.oid, p.pronamespace, p.proowner, p.prokind, p.prorettype,
+      p.proname || '(' || oidvectortypes(p.proargtypes) || ')' as signature
+    from pg_proc p
+    where p.pronamespace in ('public'::regnamespace, archive)
+      and p.proname in ('create_group','join_group_by_code','pull_group_latest',
+                        'push_group_payload','set_device_access_level')
+  loop
+    if obj.proowner <> owner_id or obj.prokind <> 'f' or obj.prorettype <> 'jsonb'::regtype
+      or obj.signature not in (
+        'create_group(text, text, jsonb, text, text, text, text, text)',
+        'join_group_by_code(text)', 'pull_group_latest(uuid)',
+        'push_group_payload(uuid, jsonb, text, text, text, text, text)',
+        'set_device_access_level(uuid, text, text, text)'
+      ) then
+      raise exception 'Unexpected routine or owner: %; review required', obj.signature;
+    end if;
+    routine := obj.oid;
+    if obj.pronamespace <> archive then
+      execute format('alter function %s set schema cotisation_archive', routine);
+    end if;
+    execute format('alter function %s security invoker', routine);
+    execute format('alter function %s set search_path = pg_catalog, pg_temp', routine);
+    execute format('revoke all on function %s from public', routine);
+    for grantee_name in
+      select distinct pg_get_userbyid(a.grantee)
+      from pg_proc p cross join lateral aclexplode(p.proacl) a
+      where p.oid = obj.oid and a.grantee not in (0, owner_id)
+    loop
+      execute format('revoke all on function %s from %I', routine, grantee_name);
+    end loop;
+  end loop;
+
+  -- If any grant could not be revoked by this owner, abort before commit.
+  if exists (
+    select from (
+      select coalesce(nspacl, acldefault('n', nspowner)) as acl from pg_namespace where oid = archive
+      union all
+      select coalesce(relacl, acldefault('r', relowner)) from pg_class where relnamespace = archive
+      union all
+      select attacl from pg_attribute join pg_class on attrelid = pg_class.oid where relnamespace = archive
+      union all
+      select coalesce(proacl, acldefault('f', proowner)) from pg_proc where pronamespace = archive
+    ) permissions cross join lateral aclexplode(permissions.acl) a
+    where a.grantee <> owner_id
+  ) then
+    raise exception 'Non-owner grant detected in archive';
   end if;
 
-  update public.group_devices
-  set
-    access_level = p_access_level,
-    member_id = p_member_id
-  where group_id = p_group_id and user_id = v_uid;
-
-  return jsonb_build_object(
-    'group_id', p_group_id,
-    'access_level', p_access_level,
-    'member_id', p_member_id
-  );
-end;
-$$;
-
--- 9. Enable Supabase Realtime on public.groups (idempotent)
-do $$
-begin
-  alter publication supabase_realtime add table public.groups;
-exception
-  when duplicate_object then null;
-end $$;
+  -- Never silently accept a publication or privileged API role that bypasses
+  -- the archive boundary. Do not edit unrelated publications or role settings.
+  if exists (select from pg_publication_tables where schemaname = 'cotisation_archive')
+    or exists (
+      select from pg_roles where rolname in ('anon','authenticated','service_role','authenticator')
+        and (has_schema_privilege(oid, archive, 'USAGE,CREATE') or pg_has_role(oid, owner_id, 'MEMBER'))
+    ) then
+    raise exception 'Archive is reachable through a publication or privileged API role';
+  end if;
+end
+$quarantine$;
+notify pgrst, 'reload schema';
+commit;

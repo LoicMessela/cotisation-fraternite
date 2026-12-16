@@ -25,7 +25,6 @@ export default function HomeScreen() {
   const {
     settings,
     permissions,
-    syncStatus,
     t,
     members,
     meetings,
@@ -130,20 +129,6 @@ export default function HomeScreen() {
     await shareMeetingTextSummary(text);
   };
 
-  const syncIndicator = useMemo(() => {
-    switch (syncStatus) {
-      case 'syncing':
-        return { dot: colors.info, label: t.sync.syncing };
-      case 'offline':
-      case 'error':
-        return { dot: colors.warning, label: t.sync.offlineSaved };
-      case 'synced':
-      case 'idle':
-      default:
-        return { dot: colors.success, label: t.sync.synced };
-    }
-  }, [syncStatus, t.sync.syncing, t.sync.offlineSaved, t.sync.synced]);
-
   return (
     <ScrollView
       style={styles.container}
@@ -152,40 +137,6 @@ export default function HomeScreen() {
     >
       {!permissions.isAnyAdmin ? (
         <ReadOnlyBanner text={t.common.readOnlyBanner} />
-      ) : null}
-
-      {settings.cloudGroupId ? (
-        <Pressable
-          onPress={() => router.push('/sync')}
-          style={({ pressed }) => [
-            styles.syncBar,
-            pressed && { opacity: 0.78 },
-          ]}
-          accessibilityRole="button"
-          accessibilityLabel={t.sync.title}
-        >
-          <View style={styles.syncBarLeft}>
-            <View
-              style={[
-                styles.statusDot,
-                { backgroundColor: syncIndicator.dot },
-              ]}
-            />
-            <Text style={styles.syncBarLabel} numberOfLines={1}>
-              {syncIndicator.label}
-            </Text>
-            {settings.cloudInviteCode ? (
-              <Text style={styles.syncBarCode} numberOfLines={1}>
-                · {settings.cloudInviteCode}
-              </Text>
-            ) : null}
-          </View>
-          <Ionicons
-            name="chevron-forward"
-            size={16}
-            color={colors.textMuted}
-          />
-        </Pressable>
       ) : null}
 
       {!selectedMeeting || !recap ? (
@@ -207,14 +158,6 @@ export default function HomeScreen() {
               onPress={() => router.push('/(tabs)/meetings')}
               style={styles.actionButton}
             />
-            {members.length === 0 ? (
-              <SecondaryButton
-                label={t.sync.joinGroup}
-                icon="cloud-download-outline"
-                onPress={() => router.push('/sync')}
-                style={styles.actionButton}
-              />
-            ) : null}
           </View>
         </View>
       ) : (

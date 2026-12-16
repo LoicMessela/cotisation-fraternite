@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
-import React, { useMemo, useState } from 'react';
+import React, { useState } from 'react';
 import {
   Alert,
   KeyboardAvoidingView,
@@ -25,28 +25,31 @@ import {
 } from '../components/UI';
 import { useBook } from '../context/BookContext';
 import { parseEurToCents } from '../domain/money';
-import { getEligibleBureauMembers } from '../domain/permissions';
 import {
   decryptAndValidateBackup,
   exportBackupToFile,
-  pickAndValidateBackupFile,
 } from '../services/exportImport';
 import { colors, radius, spacing } from '../theme/tokens';
 
 export default function SettingsScreen() {
+  const { bookVersion, settings } = useBook();
+  return <SettingsForm key={settings.accessLevel + ':' + bookVersion} />;
+}
+
+function SettingsForm() {
   const {
     settings,
     t,
-    members,
     permissions,
-    cloudConfigured,
     hasSuperPin,
+    ownerEnrollmentAllowed,
+    pendingEncryptedBackup,
+    selectEncryptedBackup,
+    clearPendingBackup,
     hasPin,
-    biometricsAvailable,
     setupSuperAdminPin,
     setupBureauPin,
     unlockSuperAdminWithPin,
-    unlockSuperAdminWithBiometrics,
     unlockBureauAdminWithPin,
     lockAdminMode,
     updateSettings,
@@ -88,100 +91,64 @@ export default function SettingsScreen() {
     'set_super' | 'set_bureau' | 'unlock_super' | 'unlock_bureau' | null
   >(null);
   const [pinInput, setPinInput] = useState('');
-  const [selectedBureauMemberId, setSelectedBureauMemberId] = useState<
-    string | null
-  >(null);
+  const [confirmPin, setConfirmPin] = useState('');
+  const [pinBusy, setPinBusy] = useState(false);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const fr = settings.language === 'fr';
 
-  const eligibleBureauMembers = useMemo(
-    () => getEligibleBureauMembers(members, settings.eligibleAdminRoles),
-    [members, settings.eligibleAdminRoles]
-  );
-
-  const activeBureauMember = useMemo(
-    () =>
-      settings.activeBureauMemberId
-        ? members.find((m) => m.id === settings.activeBureauMemberId) ?? null
-        : null,
-    [members, settings.activeBureauMemberId]
-  );
+  const closePin = () => {
+    setPinInput('');
+    setConfirmPin('');
+    setPinModalMode(null);
+  };
 
   // Encrypted backup export/import
   const [exportPassphrase, setExportPassphrase] = useState('');
-  const [pendingEncryptedJson, setPendingEncryptedJson] = useState<string | null>(null);
+  const [hidePendingBackup, setHidePendingBackup] = useState(false);
+  const pendingEncryptedJson = hidePendingBackup ? null : pendingEncryptedBackup;
+  const cancelPendingBackup = () => {
+    clearPendingBackup();
+    setImportPassphrase('');
+    setHidePendingBackup(false);
+  };
   const [importPassphrase, setImportPassphrase] = useState('');
 
   const handlePinSubmit = async () => {
-    const cleaned = pinInput.trim();
-    if (pinModalMode === 'set_super' || pinModalMode === 'set_bureau') {
-      if (!/^\d{4,6}$/.test(cleaned)) {
-        Alert.alert(t.settings.modeSection, t.settings.pinTooShort);
-        return;
-      }
-      if (pinModalMode === 'set_super') {
-        await setupSuperAdminPin(cleaned);
-      } else {
-        await setupBureauPin(cleaned);
-      }
-      setPinModalMode(null);
-      setPinInput('');
-      Alert.alert(t.settings.modeSection, t.settings.pinSaved);
+    if (pinBusy) return;
+    if (!/^\d{8,12}$/.test(pinInput)) {
+      Alert.alert(fr ? 'Utilisez 8 à 12 chiffres.' : 'Use 8 to 12 digits.');
       return;
     }
-
-    if (pinModalMode === 'unlock_super') {
-      if (hasSuperPin && !/^\d{4,6}$/.test(cleaned)) {
-        Alert.alert(t.settings.modeSection, t.settings.pinTooShort);
-        return;
-      }
-      const ok = await unlockSuperAdminWithPin(cleaned);
-      if (!ok) {
-        Alert.alert(t.settings.modeSection, t.settings.wrongPin);
-        return;
-      }
-      setPinModalMode(null);
-      setPinInput('');
+    const setting = pinModalMode === 'set_super' || pinModalMode === 'set_bureau';
+    if (setting && pinInput !== confirmPin) {
+      Alert.alert(fr ? 'Les codes ne correspondent pas.' : 'The PINs do not match.');
       return;
     }
-
-    if (pinModalMode === 'unlock_bureau') {
-      if (!selectedBureauMemberId) {
-        Alert.alert(t.bureau.unlockBureauAdmin, t.common.selectMember);
-        return;
+    setPinBusy(true);
+    try {
+      if (pinModalMode === 'set_super') await setupSuperAdminPin(pinInput);
+      else if (pinModalMode === 'set_bureau') await setupBureauPin(pinInput);
+      else {
+        const ok = pinModalMode === 'unlock_super'
+          ? await unlockSuperAdminWithPin(pinInput)
+          : await unlockBureauAdminWithPin(pinInput);
+        if (!ok) {
+          Alert.alert(fr ? 'Code refusé. Patientez avant de réessayer.' : 'PIN not accepted. Wait before trying again.');
+          return;
+        }
       }
-      if (hasPin && !/^\d{4,6}$/.test(cleaned)) {
-        Alert.alert(t.bureau.unlockBureauAdmin, t.settings.pinTooShort);
-        return;
-      }
-      const ok = await unlockBureauAdminWithPin(selectedBureauMemberId, cleaned);
-      if (!ok) {
-        Alert.alert(t.bureau.unlockBureauAdmin, t.settings.wrongPin);
-        return;
-      }
-      setPinModalMode(null);
-      setPinInput('');
+      closePin();
+    } catch {
+      Alert.alert(fr ? 'Accès non modifié.' : 'Access was not changed.');
+    } finally {
+      setPinBusy(false);
     }
   };
 
-  const handleBiometricUnlock = async () => {
-    const ok = await unlockSuperAdminWithBiometrics();
-    if (!ok) {
-      Alert.alert(t.settings.modeSection, t.settings.wrongPin);
-    }
-  };
-
-  const openUnlockBureauModal = () => {
-    setSelectedBureauMemberId(eligibleBureauMembers[0]?.id ?? null);
+  const openPin = (mode: typeof pinModalMode) => {
     setPinInput('');
-    setPinModalMode('unlock_bureau');
-  };
-
-  const openUnlockSuperModal = () => {
-    if (!hasSuperPin) {
-      void unlockSuperAdminWithPin('');
-      return;
-    }
-    setPinInput('');
-    setPinModalMode('unlock_super');
+    setConfirmPin('');
+    setPinModalMode(mode);
   };
 
   const handleSaveRules = async () => {
@@ -197,11 +164,11 @@ export default function SettingsScreen() {
       fCents === null ||
       solCents === null ||
       !Number.isFinite(rateNum) ||
-      rateNum < 0 ||
+      rateNum < 0 || rateNum > 100 ||
       !Number.isFinite(daysNum) ||
-      daysNum < 0 ||
+      daysNum < 0 || daysNum > 365 ||
       !Number.isFinite(memberCountNum) ||
-      memberCountNum < 2
+      memberCountNum < 2 || memberCountNum > 1000
     ) {
       Alert.alert(t.settings.rulesSection, t.common.invalidAmount);
       return;
@@ -222,55 +189,71 @@ export default function SettingsScreen() {
   };
 
   const handleExport = async () => {
+    if (backupBusy) return;
+    setBackupBusy(true);
     try {
       const payload = await exportBackup();
       await exportBackupToFile(payload, exportPassphrase);
+      setExportPassphrase('');
     } catch (err) {
       Alert.alert(
         t.settings.exportBackup,
         err instanceof Error ? err.message : 'Export failed'
       );
+    } finally {
+      setExportPassphrase('');
+      setBackupBusy(false);
     }
   };
 
   const confirmAndImport = (payload: Parameters<typeof importBackup>[0]) => {
-    Alert.alert(t.settings.importConfirmTitle, t.settings.importConfirmBody, [
+    const d = payload.data;
+    const review = fr
+      ? `${d.members.length} membres, ${d.meetings.length} réunions, ${d.loans.length} prêts. Cette restauration remplacera les données de cet appareil. Conservez d’abord une sauvegarde chiffrée du registre actuel.`
+      : `${d.members.length} members, ${d.meetings.length} meetings, ${d.loans.length} loans. This restore replaces the records on this device. Keep an encrypted backup of the current ledger first.`;
+    Alert.alert(t.settings.importConfirmTitle, review, [
       { text: t.common.cancel, style: 'cancel' },
       {
         text: t.common.confirm,
         onPress: async () => {
-          await importBackup(payload);
-          Alert.alert(t.settings.title, t.settings.importSuccess);
+          try {
+            await importBackup(payload);
+            Alert.alert(t.settings.title, t.settings.importSuccess);
+          } catch {
+            Alert.alert(fr ? 'Restauration impossible.' : 'Restore could not be completed.');
+          }
         },
       },
     ]);
   };
 
   const handleImport = async () => {
-    const res = await pickAndValidateBackupFile();
-    if (res.status === 'cancelled') return;
-    if (res.status === 'error') {
-      Alert.alert(t.settings.importBackup, res.message);
-      return;
+    setHidePendingBackup(false);
+    try {
+      await selectEncryptedBackup();
+    } catch (error) {
+      Alert.alert(t.settings.importBackup, error instanceof Error ? error.message : 'Backup unavailable.');
     }
-    if (res.status === 'encrypted') {
-      setImportPassphrase('');
-      setPendingEncryptedJson(res.rawJson);
-      return;
-    }
-    confirmAndImport(res.payload);
   };
 
-  const handleDecryptAndImport = () => {
-    if (!pendingEncryptedJson) return;
-    const res = decryptAndValidateBackup(pendingEncryptedJson, importPassphrase);
-    if (!res.ok) {
-      Alert.alert(t.settings.importBackup, res.error);
-      return;
+  const handleDecryptAndImport = async () => {
+    if (!pendingEncryptedJson || backupBusy) return;
+    setBackupBusy(true);
+    try {
+      const res = await decryptAndValidateBackup(pendingEncryptedJson, importPassphrase);
+      if (!res.ok) {
+        Alert.alert(t.settings.importBackup, res.error);
+        return;
+      }
+      setHidePendingBackup(true);
+      clearPendingBackup();
+      setImportPassphrase('');
+      confirmAndImport(res.payload);
+    } catch {
+      Alert.alert(fr ? 'Sauvegarde illisible.' : 'Backup could not be read.');
+    } finally {
+      setBackupBusy(false);
     }
-    setPendingEncryptedJson(null);
-    setImportPassphrase('');
-    confirmAndImport(res.payload);
   };
 
   const handleLoadSample = () => {
@@ -300,7 +283,6 @@ export default function SettingsScreen() {
     ]);
   };
 
-  const activeMembers = members.filter((m) => m.isActive);
 
   return (
     <View style={styles.container}>
@@ -358,11 +340,6 @@ export default function SettingsScreen() {
               <Text style={styles.switchTitle}>
                 {t.bureau.accessLevelLabel}
               </Text>
-              {settings.accessLevel === 'bureau_admin' && activeBureauMember ? (
-                <Text style={styles.activeOfficerText}>
-                  {activeBureauMember.fullName} · {t.roles[activeBureauMember.role]}
-                </Text>
-              ) : null}
             </View>
             <StatusPill
               label={
@@ -381,229 +358,82 @@ export default function SettingsScreen() {
               }
             />
           </View>
-          <Text style={[styles.mutedText, { marginBottom: spacing.md }]}>
-            {t.settings.staffModeHint}
+          <Text style={styles.mutedText}>
+            {fr ? 'Votre registre reste sur cet appareil. La synchronisation cloud est désactivée.'
+              : 'Your ledger stays on this device. Cloud sync is disabled.'}
           </Text>
-
           <View style={{ gap: spacing.sm }}>
-            {settings.accessLevel === 'super_admin' ? (
+            {settings.accessLevel === 'member' ? (
               <>
-                <PrimaryButton
-                  label={t.bureau.title}
-                  icon="shield-checkmark-outline"
-                  onPress={() => router.push('/bureau')}
-                />
-                <SecondaryButton
-                  label={
-                    hasSuperPin
-                      ? t.bureau.changeSuperAdminPin
-                      : t.bureau.setSuperAdminPin
-                  }
-                  icon="key-outline"
-                  onPress={() => {
-                    setPinInput('');
-                    setPinModalMode('set_super');
-                  }}
-                />
-                <SecondaryButton
-                  label={
-                    hasPin ? t.bureau.changeBureauPin : t.bureau.setBureauPin
-                  }
-                  icon="keypad-outline"
-                  onPress={() => {
-                    setPinInput('');
-                    setPinModalMode('set_bureau');
-                  }}
-                />
-                <SecondaryButton
-                  label={t.settings.lockAdmin}
-                  icon="lock-closed-outline"
-                  onPress={lockAdminMode}
-                />
-              </>
-            ) : settings.accessLevel === 'bureau_admin' ? (
-              <>
-                <PrimaryButton
-                  label={t.bureau.unlockSuperAdmin}
-                  icon="shield-outline"
-                  onPress={openUnlockSuperModal}
-                />
-                {biometricsAvailable && hasSuperPin ? (
-                  <SecondaryButton
-                    label={t.settings.unlockBiometric}
-                    icon="finger-print-outline"
-                    onPress={handleBiometricUnlock}
+                {hasSuperPin || ownerEnrollmentAllowed ? (
+                  <PrimaryButton
+                    label={hasSuperPin ? t.bureau.unlockSuperAdmin : t.bureau.setSuperAdminPin}
+                    icon="shield-outline"
+                    onPress={() => openPin(hasSuperPin ? 'unlock_super' : 'set_super')}
                   />
+                ) : (
+                  <Text style={styles.mutedText}>
+                    {fr ? 'Le code du responsable est indisponible. Demandez une restauration sécurisée.'
+                      : 'The owner PIN is unavailable. Use the supported recovery process.'}
+                  </Text>
+                )}
+                {hasPin ? (
+                  <SecondaryButton label={t.bureau.unlockBureauAdmin}
+                    icon="lock-open-outline" onPress={() => openPin('unlock_bureau')} />
                 ) : null}
-                <SecondaryButton
-                  label={t.bureau.title}
-                  icon="people-outline"
-                  onPress={() => router.push('/bureau')}
-                />
-                <SecondaryButton
-                  label={t.settings.lockAdmin}
-                  icon="lock-closed-outline"
-                  onPress={lockAdminMode}
-                />
               </>
             ) : (
               <>
-                <PrimaryButton
-                  label={t.bureau.unlockBureauAdmin}
-                  icon="lock-open-outline"
-                  onPress={openUnlockBureauModal}
-                />
-                <SecondaryButton
-                  label={t.bureau.unlockSuperAdmin}
-                  icon="shield-outline"
-                  onPress={openUnlockSuperModal}
-                />
-                {biometricsAvailable && hasSuperPin ? (
-                  <SecondaryButton
-                    label={t.settings.unlockBiometric}
-                    icon="finger-print-outline"
-                    onPress={handleBiometricUnlock}
-                  />
-                ) : null}
-                <SecondaryButton
-                  label={t.bureau.title}
-                  icon="people-outline"
-                  onPress={() => router.push('/bureau')}
-                />
+                <PrimaryButton label={fr ? 'Ouvrir le registre' : 'Open ledger'}
+                  icon="book-outline" onPress={() => router.replace('/(tabs)')} />
+                {settings.accessLevel === 'super_admin' ? (
+                  <>
+                    <SecondaryButton label={t.bureau.title} icon="people-outline"
+                      onPress={() => router.push('/bureau')} />
+                    <SecondaryButton label={t.bureau.changeSuperAdminPin} icon="key-outline"
+                      onPress={() => openPin('set_super')} />
+                    <SecondaryButton label={hasPin ? t.bureau.changeBureauPin : t.bureau.setBureauPin}
+                      icon="keypad-outline" onPress={() => openPin('set_bureau')} />
+                  </>
+                ) : (
+                  <SecondaryButton label={t.bureau.unlockSuperAdmin} icon="shield-outline"
+                    onPress={() => openPin('unlock_super')} />
+                )}
+                <SecondaryButton label={t.settings.lockAdmin} icon="lock-closed-outline"
+                  onPress={lockAdminMode} />
               </>
             )}
           </View>
-
-          <View style={styles.divider} />
-
-          <View style={styles.switchRow}>
-            <View style={{ flex: 1, paddingRight: 12 }}>
-              <Text style={styles.switchTitle}>{t.settings.appLock}</Text>
-              <Text style={styles.mutedText}>{t.settings.appLockHint}</Text>
-            </View>
-            <Switch
-              value={settings.appLockEnabled}
-              onValueChange={(val) => updateSettings({ appLockEnabled: val })}
-              trackColor={{ true: colors.primary }}
-            />
-          </View>
-        </Card>
-
-        {/* My Profile on This Phone */}
-        <SectionHeader title={t.settings.myProfileSection} />
-        <Card>
-          <Text style={[styles.mutedText, { marginBottom: spacing.md }]}>
-            {t.settings.myProfileHint}
-          </Text>
-          <View style={styles.pickerWrap}>
-            <Pressable
-              onPress={() => updateSettings({ currentMemberId: null })}
-              style={[
-                styles.pickerChip,
-                !settings.currentMemberId && styles.pickerChipSelected,
-              ]}
-            >
-              <Text
-                style={[
-                  styles.pickerChipText,
-                  !settings.currentMemberId && { color: colors.white },
-                ]}
-              >
-                {t.settings.myProfileNone}
-              </Text>
-            </Pressable>
-            {activeMembers.map((m) => {
-              const selected = settings.currentMemberId === m.id;
-              return (
-                <Pressable
-                  key={m.id}
-                  onPress={() => updateSettings({ currentMemberId: m.id })}
-                  style={[
-                    styles.pickerChip,
-                    selected && styles.pickerChipSelected,
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.pickerChipText,
-                      selected && { color: colors.white },
-                    ]}
-                  >
-                    {m.fullName}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </Card>
-
-        {/* Cloud Sync */}
-        <SectionHeader title={t.sync.title} />
-        <Card>
-          <View style={styles.rowBetween}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.switchTitle}>
-                {settings.cloudGroupId && settings.cloudInviteCode
-                  ? `${t.sync.connected} · ${settings.cloudInviteCode}`
-                  : !cloudConfigured
-                  ? t.sync.notConfigured
-                  : t.sync.notConnected}
-              </Text>
-              <Text style={styles.mutedText}>{t.sync.subtitle}</Text>
-            </View>
-            <StatusPill
-              label={
-                settings.cloudGroupId
-                  ? t.sync.connected
-                  : !cloudConfigured
-                  ? t.sync.notConfigured
-                  : t.sync.notConnected
-              }
-              tone={
-                settings.cloudGroupId
-                  ? 'success'
-                  : !cloudConfigured
-                  ? 'warning'
-                  : 'neutral'
-              }
-            />
-          </View>
-          <SecondaryButton
-            label={t.sync.title}
-            icon="cloud-outline"
-            onPress={() => router.push('/sync')}
-            style={{ marginTop: spacing.md }}
-          />
         </Card>
 
         {/* Encrypted Backup & Sharing */}
         <SectionHeader title={t.settings.backupSection} />
         <Card>
           <Text style={[styles.mutedText, { marginBottom: spacing.md }]}>
-            {t.settings.backupHint}
+            {fr ? 'Les sauvegardes sont chiffrées et réservées au responsable du registre. Conservez la phrase secrète séparément.' : 'Backups are encrypted and reserved for the ledger owner. Store the passphrase separately.'}
           </Text>
-          {permissions.canExportBackup ? (
+          {permissions.isSuperAdmin ? (
             <InputField
-              label={t.settings.passphraseLabel}
+              label={fr ? 'Phrase secrète (14 à 256 caractères)' : 'Passphrase (14 to 256 characters)'}
               value={exportPassphrase}
               onChangeText={setExportPassphrase}
-              placeholder={t.settings.passphrasePlaceholder}
+              placeholder={fr ? 'Phrase secrète obligatoire' : 'Passphrase required'}
               secureTextEntry
             />
           ) : null}
           <View style={{ gap: spacing.sm }}>
-            {permissions.canExportBackup ? (
+            {permissions.isSuperAdmin ? (
               <PrimaryButton
                 label={t.settings.exportBackup}
                 icon="cloud-upload-outline"
                 onPress={handleExport}
+                disabled={backupBusy}
               />
             ) : null}
-            <SecondaryButton
-              label={t.settings.importBackup}
-              icon="download-outline"
-              onPress={handleImport}
-            />
+            {permissions.isSuperAdmin ? (
+              <SecondaryButton label={t.settings.importBackup} icon="download-outline"
+                onPress={handleImport} />
+            ) : null}
           </View>
         </Card>
 
@@ -729,7 +559,7 @@ export default function SettingsScreen() {
         visible={pinModalMode !== null}
         animationType="slide"
         transparent
-        onRequestClose={() => setPinModalMode(null)}
+        onRequestClose={closePin}
       >
         <KeyboardAvoidingView
           behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
@@ -751,7 +581,7 @@ export default function SettingsScreen() {
                   : t.bureau.unlockBureauAdmin}
               </Text>
               <Pressable
-                onPress={() => setPinModalMode(null)}
+                onPress={closePin}
                 hitSlop={10}
                 style={styles.iconBtn}
               >
@@ -762,75 +592,35 @@ export default function SettingsScreen() {
               style={{ maxHeight: modalMaxHeight, marginTop: spacing.md }}
               keyboardShouldPersistTaps="handled"
             >
-              {pinModalMode === 'unlock_bureau' ? (
-                <View style={{ marginBottom: spacing.md }}>
-                  <Text style={styles.pickerLabel}>
-                    {t.bureau.selectBureauMember}
-                  </Text>
-                  {eligibleBureauMembers.length === 0 ? (
-                    <Text style={styles.mutedText}>
-                      {t.bureau.noEligibleMembers}
-                    </Text>
-                  ) : (
-                    <View style={styles.pickerWrap}>
-                      {eligibleBureauMembers.map((m) => {
-                        const selected = selectedBureauMemberId === m.id;
-                        return (
-                          <Pressable
-                            key={m.id}
-                            onPress={() => setSelectedBureauMemberId(m.id)}
-                            style={[
-                              styles.pickerChip,
-                              selected && styles.pickerChipSelected,
-                            ]}
-                          >
-                            <Text
-                              style={[
-                                styles.pickerChipText,
-                                selected && { color: colors.white },
-                              ]}
-                            >
-                              {m.fullName} ({t.roles[m.role]})
-                            </Text>
-                          </Pressable>
-                        );
-                      })}
-                    </View>
-                  )}
-                  {!hasPin ? (
-                    <Text style={[styles.mutedText, { marginTop: spacing.sm }]}>
-                      {t.bureau.noBureauPinHint}
-                    </Text>
-                  ) : null}
-                </View>
-              ) : null}
-
-              {pinModalMode !== 'unlock_bureau' ||
-              (eligibleBureauMembers.length > 0 && hasPin) ? (
+              <InputField
+                label={fr ? 'Code (8 à 12 chiffres)' : 'PIN (8–12 digits)'}
+                value={pinInput}
+                onChangeText={setPinInput}
+                keyboardType="number-pad"
+                secureTextEntry
+                maxLength={12}
+              />
+              {pinModalMode === 'set_super' || pinModalMode === 'set_bureau' ? (
                 <InputField
-                  label={t.settings.enterPin}
-                  value={pinInput}
-                  onChangeText={setPinInput}
+                  label={fr ? 'Confirmer le code' : 'Confirm PIN'}
+                  value={confirmPin}
+                  onChangeText={setConfirmPin}
                   keyboardType="number-pad"
                   secureTextEntry
-                  maxLength={6}
-                  placeholder={t.settings.newPinPlaceholder}
+                  maxLength={12}
                 />
               ) : null}
             </ScrollView>
             <View style={styles.modalActions}>
               <SecondaryButton
                 label={t.common.cancel}
-                onPress={() => setPinModalMode(null)}
+                onPress={closePin}
                 style={{ flex: 1 }}
               />
               <PrimaryButton
                 label={t.common.confirm}
                 onPress={handlePinSubmit}
-                disabled={
-                  pinModalMode === 'unlock_bureau' &&
-                  eligibleBureauMembers.length === 0
-                }
+                disabled={pinBusy}
                 style={{ flex: 1 }}
               />
             </View>
@@ -843,7 +633,7 @@ export default function SettingsScreen() {
         visible={pendingEncryptedJson !== null}
         animationType="slide"
         transparent
-        onRequestClose={() => setPendingEncryptedJson(null)}
+        onRequestClose={() => cancelPendingBackup()}
       >
         <KeyboardAvoidingView
           behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
@@ -853,7 +643,7 @@ export default function SettingsScreen() {
             <View style={styles.rowBetween}>
               <Text style={styles.modalTitle}>{t.settings.importBackup}</Text>
               <Pressable
-                onPress={() => setPendingEncryptedJson(null)}
+                onPress={() => cancelPendingBackup()}
                 hitSlop={10}
                 style={styles.iconBtn}
               >
@@ -874,12 +664,13 @@ export default function SettingsScreen() {
             <View style={styles.modalActions}>
               <SecondaryButton
                 label={t.common.cancel}
-                onPress={() => setPendingEncryptedJson(null)}
+                onPress={() => cancelPendingBackup()}
                 style={{ flex: 1 }}
               />
               <PrimaryButton
                 label={t.common.confirm}
                 onPress={handleDecryptAndImport}
+                disabled={backupBusy}
                 style={{ flex: 1 }}
               />
             </View>

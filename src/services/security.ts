@@ -1,184 +1,116 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
+import { scryptAsync } from '@noble/hashes/scrypt.js';
+import { getRandomBytesAsync } from 'expo-crypto';
 import * as LocalAuthentication from 'expo-local-authentication';
 import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
-import { hashPin, randomHex, verifyPin } from '../domain/crypto';
 
-const PIN_SALT_KEY = 'meetingbook_bureau_pin_salt';
-const PIN_HASH_KEY = 'meetingbook_bureau_pin_hash';
+type Tier = 'owner' | 'bureau';
+type Credential = { salt: string; hash: string; attempts: number; retryAt: number };
 
-const SUPER_PIN_SALT_KEY = 'meetingbook_super_pin_salt';
-const SUPER_PIN_HASH_KEY = 'meetingbook_super_pin_hash';
+const key = (tier: Tier) => 'meetingbook.local.v2.' + tier;
+const native = () => Platform.OS === 'android' || Platform.OS === 'ios';
+const storageOptions = { keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY };
+const inProgress = new Set<Tier>();
 
-// --- Level 1: Bureau Admin PIN ---
+async function readCredential(tier: Tier): Promise<Credential | null> {
+  if (!native()) throw new Error('Ledger security requires a native build.');
+  const raw = await SecureStore.getItemAsync(key(tier), storageOptions);
+  if (raw === null) return null;
+  const data = JSON.parse(raw) as Credential;
+  if (!/^[0-9a-f]{32}$/.test(data.salt) || !/^[0-9a-f]{64}$/.test(data.hash) ||
+      !Number.isSafeInteger(data.attempts) || data.attempts < 0 ||
+      !Number.isSafeInteger(data.retryAt) || data.retryAt < 0) {
+    throw new Error('The saved access credential could not be read.');
+  }
+  return data;
+}
 
-export async function hasBureauPin(): Promise<boolean> {
-  if (Platform.OS === 'web') return false;
+const write = (tier: Tier, value: Credential) =>
+  SecureStore.setItemAsync(key(tier), JSON.stringify(value), storageOptions);
+
+export const isValidNewPin = (pin: string) => /^\d{8,12}$/.test(pin);
+export const hasSuperAdminPin = async () => Boolean(await readCredential('owner'));
+export const hasBureauPin = async () => Boolean(await readCredential('bureau'));
+
+async function derive(pin: string, salt: string): Promise<Uint8Array> {
+  return scryptAsync(pin, hexToBytes(salt), {
+    N: 2 ** 16, r: 8, p: 2, dkLen: 32, maxmem: 96 * 1024 * 1024,
+  });
+}
+
+async function setPin(tier: Tier, pin: string): Promise<void> {
+  if (!native() || !isValidNewPin(pin) || inProgress.has(tier)) {
+    throw new Error('Choose an 8–12 digit PIN.');
+  }
+  inProgress.add(tier);
   try {
-    const hash = await SecureStore.getItemAsync(PIN_HASH_KEY);
-    return Boolean(hash);
+    const salt = bytesToHex(await getRandomBytesAsync(16));
+    const hash = bytesToHex(await derive(pin, salt));
+    await write(tier, { salt, hash, attempts: 0, retryAt: 0 });
+  } finally {
+    inProgress.delete(tier);
+  }
+}
+
+async function verify(tier: Tier, pin: string): Promise<boolean> {
+  if (!isValidNewPin(pin) || !native() || inProgress.has(tier)) return false;
+  inProgress.add(tier);
+  try {
+    const saved = await readCredential(tier);
+    if (!saved || Date.now() < saved.retryAt) return false;
+    const attempts = Math.min(saved.attempts + 1, 1000);
+    const delay = attempts < 3 ? 0 : Math.min(60 * 60, 5 * 2 ** Math.min(attempts - 3, 10));
+    // Reserve the attempt before running the KDF, so restarting does not reset retries.
+    await write(tier, { ...saved, attempts, retryAt: Date.now() + delay * 1000 });
+    const derived = await derive(pin, saved.salt);
+    const expected = hexToBytes(saved.hash);
+    let mismatch = 0;
+    for (let i = 0; i < expected.length; i++) mismatch |= expected[i] ^ derived[i];
+    derived.fill(0);
+    if (mismatch !== 0) return false;
+    await write(tier, { ...saved, attempts: 0, retryAt: 0 });
+    return true;
   } catch {
     return false;
+  } finally {
+    inProgress.delete(tier);
   }
 }
 
-export async function setBureauPin(pin: string): Promise<void> {
-  if (Platform.OS === 'web') return;
-  const salt = randomHex(16);
-  const hash = hashPin(pin, salt);
-  await SecureStore.setItemAsync(PIN_SALT_KEY, salt);
-  await SecureStore.setItemAsync(PIN_HASH_KEY, hash);
+export const setSuperAdminPin = (pin: string) => setPin('owner', pin);
+export const setBureauPin = (pin: string) => setPin('bureau', pin);
+export const verifySuperAdminPin = (pin: string) => verify('owner', pin);
+export const verifyBureauPin = (pin: string) => verify('bureau', pin);
+
+export async function revokeBureauPin(): Promise<void> {
+  if (!native()) throw new Error('Ledger security requires a native build.');
+  await SecureStore.deleteItemAsync(key('bureau'), storageOptions);
 }
 
-export async function verifyBureauPin(pin: string): Promise<boolean> {
-  if (Platform.OS === 'web') return true;
-  try {
-    const [salt, expectedHash] = await Promise.all([
-      SecureStore.getItemAsync(PIN_SALT_KEY),
-      SecureStore.getItemAsync(PIN_HASH_KEY),
-    ]);
-    if (!salt || !expectedHash) return false;
-    return verifyPin(pin, salt, expectedHash);
-  } catch {
-    return false;
-  }
-}
-
-export async function clearBureauPin(): Promise<void> {
-  if (Platform.OS === 'web') return;
-  try {
-    await SecureStore.deleteItemAsync(PIN_SALT_KEY);
-    await SecureStore.deleteItemAsync(PIN_HASH_KEY);
-  } catch {
-    // Ignore if already absent
-  }
-}
-
-// --- Level 2: Super Admin PIN ---
-
-export async function hasSuperAdminPin(): Promise<boolean> {
-  if (Platform.OS === 'web') return false;
-  try {
-    const hash = await SecureStore.getItemAsync(SUPER_PIN_HASH_KEY);
-    return Boolean(hash);
-  } catch {
-    return false;
-  }
-}
-
-export async function setSuperAdminPin(pin: string): Promise<void> {
-  if (Platform.OS === 'web') return;
-  const salt = randomHex(16);
-  const hash = hashPin(pin, salt);
-  await SecureStore.setItemAsync(SUPER_PIN_SALT_KEY, salt);
-  await SecureStore.setItemAsync(SUPER_PIN_HASH_KEY, hash);
-}
-
-export async function verifySuperAdminPin(pin: string): Promise<boolean> {
-  if (Platform.OS === 'web') return true;
-  try {
-    const [salt, expectedHash] = await Promise.all([
-      SecureStore.getItemAsync(SUPER_PIN_SALT_KEY),
-      SecureStore.getItemAsync(SUPER_PIN_HASH_KEY),
-    ]);
-    if (!salt || !expectedHash) return true;
-    return verifyPin(pin, salt, expectedHash);
-  } catch {
-    return false;
-  }
-}
-
-export async function clearSuperAdminPin(): Promise<void> {
-  if (Platform.OS === 'web') return;
-  try {
-    await SecureStore.deleteItemAsync(SUPER_PIN_SALT_KEY);
-    await SecureStore.deleteItemAsync(SUPER_PIN_HASH_KEY);
-  } catch {
-    // Ignore if already absent
-  }
-}
-
-export interface PinMaterial {
-  superAdminPinSalt: string | null;
-  superAdminPinHash: string | null;
-  bureauAdminPinSalt: string | null;
-  bureauAdminPinHash: string | null;
-}
-
-export async function exportPinMaterial(): Promise<PinMaterial> {
-  if (Platform.OS === 'web') {
-    return {
-      superAdminPinSalt: null,
-      superAdminPinHash: null,
-      bureauAdminPinSalt: null,
-      bureauAdminPinHash: null,
-    };
-  }
-  try {
-    const [superAdminPinSalt, superAdminPinHash, bureauAdminPinSalt, bureauAdminPinHash] =
-      await Promise.all([
-        SecureStore.getItemAsync(SUPER_PIN_SALT_KEY),
-        SecureStore.getItemAsync(SUPER_PIN_HASH_KEY),
-        SecureStore.getItemAsync(PIN_SALT_KEY),
-        SecureStore.getItemAsync(PIN_HASH_KEY),
-      ]);
-    return {
-      superAdminPinSalt: superAdminPinSalt ?? null,
-      superAdminPinHash: superAdminPinHash ?? null,
-      bureauAdminPinSalt: bureauAdminPinSalt ?? null,
-      bureauAdminPinHash: bureauAdminPinHash ?? null,
-    };
-  } catch {
-    return {
-      superAdminPinSalt: null,
-      superAdminPinHash: null,
-      bureauAdminPinSalt: null,
-      bureauAdminPinHash: null,
-    };
-  }
-}
-
-export async function importPinMaterial(material: PinMaterial): Promise<void> {
-  if (Platform.OS === 'web') return;
-  try {
-    if (material.superAdminPinSalt && material.superAdminPinHash) {
-      await Promise.all([
-        SecureStore.setItemAsync(SUPER_PIN_SALT_KEY, material.superAdminPinSalt),
-        SecureStore.setItemAsync(SUPER_PIN_HASH_KEY, material.superAdminPinHash),
-      ]);
-    }
-    if (material.bureauAdminPinSalt && material.bureauAdminPinHash) {
-      await Promise.all([
-        SecureStore.setItemAsync(PIN_SALT_KEY, material.bureauAdminPinSalt),
-        SecureStore.setItemAsync(PIN_HASH_KEY, material.bureauAdminPinHash),
-      ]);
-    }
-  } catch {
-    // Ignore storage write errors on unsupported platforms
-  }
-}
-
-// --- Biometrics / Device Auth ---
-
-export async function canUseBiometrics(): Promise<boolean> {
-  if (Platform.OS === 'web') return false;
-  try {
-    const hasHardware = await LocalAuthentication.hasHardwareAsync();
-    const isEnrolled = await LocalAuthentication.isEnrolledAsync();
-    return hasHardware && isEnrolled;
-  } catch {
-    return false;
-  }
+export async function retireLegacyCredentials(): Promise<void> {
+  if (!native()) return;
+  const oldKeys = ['meetingbook_bureau_pin_salt', 'meetingbook_bureau_pin_hash',
+    'meetingbook_super_pin_salt', 'meetingbook_super_pin_hash'];
+  await Promise.all(oldKeys.map(k => SecureStore.deleteItemAsync(k)));
+  const supabaseKeys = (await AsyncStorage.getAllKeys()).filter(k =>
+    /^sb-.+-auth-token(?:-user|-code-verifier)?$/.test(k) || k === 'supabase.auth.token');
+  if (supabaseKeys.length > 0) await AsyncStorage.multiRemove(supabaseKeys);
 }
 
 export async function authenticateDevice(promptMessage: string): Promise<boolean> {
-  if (Platform.OS === 'web') return true;
+  if (!native()) return false;
   try {
-    const res = await LocalAuthentication.authenticateAsync({
+    const level = await LocalAuthentication.getEnrolledLevelAsync();
+    if (level === LocalAuthentication.SecurityLevel.NONE) return false;
+    const result = await LocalAuthentication.authenticateAsync({
       promptMessage,
       fallbackLabel: 'Use Device PIN',
       disableDeviceFallback: false,
+      biometricsSecurityLevel: 'strong',
     });
-    return res.success;
+    return result.success;
   } catch {
     return false;
   }

@@ -1,5 +1,6 @@
-import * as SQLite from 'expo-sqlite';
+import type * as SQLite from 'expo-sqlite';
 import { DEFAULT_SETTINGS } from '../domain/types';
+import { openEncryptedLedger } from './ledgerStorage';
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
 
@@ -264,10 +265,18 @@ async function initializeDatabase(db: SQLite.SQLiteDatabase): Promise<void> {
 export async function getDb(): Promise<SQLite.SQLiteDatabase> {
   if (!dbPromise) {
     dbPromise = (async () => {
-      const db = await SQLite.openDatabaseAsync('meetingbook.db');
-      await initializeDatabase(db);
-      return db;
-    })();
+      const db = await openEncryptedLedger();
+      try {
+        await initializeDatabase(db);
+        return db;
+      } catch {
+        await db.closeAsync().catch(() => undefined);
+        throw new Error('Impossible de préparer le registre sécurisé. Ne désinstallez pas l’application.');
+      }
+    })().catch((error: unknown) => {
+      dbPromise = null; // Allow a retry after the device is unlocked.
+      throw error;
+    });
   }
   return dbPromise;
 }

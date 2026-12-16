@@ -12,6 +12,7 @@
     },
     "android": {
       "package": "com.meetingbook.app",
+      "allowBackup": false,
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -25,7 +26,18 @@
     },
     "plugins": [
       "expo-router",
-      "expo-sqlite",
+      [
+        "expo-sqlite",
+        {
+          "useSQLCipher": true
+        }
+      ],
+      [
+        "expo-local-authentication",
+        {
+          "faceIDPermission": "Allow Cotisation Fraternité to unlock the private ledger."
+        }
+      ],
       "expo-sharing",
       [
         "expo-notifications",
@@ -33,7 +45,12 @@
           "color": "#14532D"
         }
       ],
-      "expo-secure-store",
+      [
+        "expo-secure-store",
+        {
+          "configureAndroidBackup": true
+        }
+      ],
       "expo-font"
     ],
     "extra": {

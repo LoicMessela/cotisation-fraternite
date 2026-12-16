@@ -430,20 +430,32 @@ export async function deleteMember(id: string): Promise<void> {
 }
 
 /**
- * GDPR-friendly member self-delete / archive: erases personal info (name, phone)
- * and marks member inactive while preserving historical contribution totals.
+ * Mask direct identifiers in the current ledger while retaining financial totals.
+ * Historical backups and free-text notes are not guaranteed anonymous.
  */
 export async function anonymizeMember(
   id: string,
   formerLabel: string
 ): Promise<void> {
   const db = await getDb();
-  await db.runAsync(
-    `UPDATE members
-     SET full_name = ?, phone = '', role = 'member', is_active = 0
-     WHERE id = ?`,
-    [formerLabel, id]
-  );
+  await db.withTransactionAsync(async () => {
+    const member = await db.getFirstAsync<{ full_name: string }>(
+      'SELECT full_name FROM members WHERE id = ?', [id]);
+    if (!member) return;
+    const entries = await db.getAllAsync<MeetingContributionRow>(
+      'SELECT * FROM meeting_contributions WHERE member_id = ?', [id]);
+    for (const entry of entries) {
+      const parsed = mapMeetingContribution(entry);
+      const splitDetails = parsed.splitDetails.map((part) => ({ ...part, name: formerLabel }));
+      await db.runAsync(
+        'UPDATE meeting_contributions SET split_details_json = ? WHERE id = ?',
+        [JSON.stringify(splitDetails), parsed.id]);
+    }
+    await db.runAsync(
+      `UPDATE members SET full_name = ?, phone = '', share_group = '', role = 'member',
+       is_active = 0 WHERE id = ?`,
+      [formerLabel, id]);
+  });
 }
 
 // --- Meetings & Contributions ---
@@ -908,4 +920,35 @@ export async function resetAllData(): Promise<void> {
       DELETE FROM members;
     `);
   });
+}
+
+// Outside portable backups: an occupied ledger may never become a first-run
+// enrollment simply because a device credential disappeared.
+export async function canEnrollLocalOwner(): Promise<boolean> {
+  const db = await getDb();
+  await db.execAsync(`
+    CREATE TABLE IF NOT EXISTS local_owner_enrollment (
+      id INTEGER PRIMARY KEY CHECK (id = 1)
+    );
+  `);
+  const result = await db.getFirstAsync<{ occupied: number }>(`
+    SELECT (
+      EXISTS(SELECT 1 FROM local_owner_enrollment) OR
+      EXISTS(SELECT 1 FROM members) OR EXISTS(SELECT 1 FROM meetings) OR
+      EXISTS(SELECT 1 FROM meeting_contributions) OR EXISTS(SELECT 1 FROM loans) OR
+      EXISTS(SELECT 1 FROM loan_repayments) OR EXISTS(SELECT 1 FROM solidarity_contributions) OR
+      EXISTS(SELECT 1 FROM solidarity_payouts)
+    ) AS occupied
+  `);
+  return result?.occupied === 0;
+}
+
+export async function markLocalOwnerEnrolled(): Promise<void> {
+  const db = await getDb();
+  await db.execAsync(`
+    CREATE TABLE IF NOT EXISTS local_owner_enrollment (
+      id INTEGER PRIMARY KEY CHECK (id = 1)
+    );
+    INSERT OR IGNORE INTO local_owner_enrollment (id) VALUES (1);
+  `);
 }
