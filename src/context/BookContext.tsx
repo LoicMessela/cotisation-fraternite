@@ -127,7 +127,7 @@ const BookContext = createContext<BookContextValue | null>(null);
 
 export function BookProvider({ children }: { children: React.ReactNode }) {
   const [ready, setReady] = useState(false);
-  const [appUnlocked, setAppUnlocked] = useState(false);
+  const [appUnlocked, setAppUnlocked] = useState(true);
   const [startupError, setStartupError] = useState(false);
   const [hasPin, setHasPin] = useState(false);
   const [hasSuperPin, setHasSuperPin] = useState(false);
@@ -145,7 +145,9 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
   const [loans, setLoans] = useState<Loan[]>([]);
   const [loanRepayments, setLoanRepayments] = useState<LoanRepayment[]>([]);
 
-  const session = useRef({ unlocked: false, role: 'member' as AccessLevel, expiresAt: 0, epoch: 0 });
+  const session = useRef({ unlocked: true, role: 'member' as AccessLevel, expiresAt: 0, epoch: 0 });
+  const appLockEnabledRef = useRef(settings.appLockEnabled);
+  appLockEnabledRef.current = settings.appLockEnabled;
   const authBusy = useRef(false);
   const enrollmentBusy = useRef(false);
   const background = useRef(false);
@@ -175,8 +177,10 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
     const listener = AppState.addEventListener('change', (state) => {
       background.current = state === 'background';
       if (state === 'background') {
-        session.current.unlocked = false;
-        setAppUnlocked(false);
+        if (appLockEnabledRef.current) {
+          session.current.unlocked = false;
+          setAppUnlocked(false);
+        }
         void lockAdminModeAction();
       }
     });
@@ -231,6 +235,42 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
     setHasPin(pinSet);
     setHasSuperPin(ownerSet);
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const s = await repo.getSettings();
+        if (cancelled) return;
+        if (s.appLockEnabled) {
+          session.current.unlocked = false;
+          setAppUnlocked(false);
+          setSettings((prev) => ({ ...prev, language: s.language, appLockEnabled: true }));
+          setReady(true);
+          return;
+        }
+        session.current.unlocked = true;
+        await refresh();
+        if (!credentialsRetired.current) {
+          await security.retireLegacyCredentials();
+          credentialsRetired.current = true;
+        }
+        if (!legacyCleared.current) legacyCleared.current = await clearLegacyLoanReminders();
+        if (!cancelled) {
+          setAppUnlocked(true);
+          setReady(true);
+        }
+      } catch {
+        if (!cancelled) {
+          session.current.unlocked = false;
+          setStartupError(true);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [refresh]);
 
   const unlockAppAction = useCallback(async (): Promise<boolean> => {
     if (authBusy.current || background.current) return false;
@@ -336,7 +376,7 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
 
   const updateSettingsAction = useCallback(
     async (patch: Partial<AppSettings>) => {
-      const localKeys = new Set(['language']);
+      const localKeys = new Set(['language', 'appLockEnabled']);
       const governanceKeys = new Set([
         'groupName', 'monthlySavingsCents', 'foodFeeCents', 'annualSolidarityCents',
         'loanRatePerPeriod', 'loanPeriodMonths', 'recipientPaysSavings', 'recipientPaysFood',
@@ -675,12 +715,11 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
   );
 
   const exportBackupAction = useCallback(async () => {
-    requireAccess(true);
+    requireAccess(false);
     return repo.exportBackupPayload();
   }, [requireAccess]);
 
   const selectEncryptedBackup = useCallback(async () => {
-    requireAccess(true);
     if (backupPickerBusy.current) return;
     backupPickerBusy.current = true;
     try {
@@ -690,24 +729,35 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
     } finally {
       backupPickerBusy.current = false;
     }
-  }, [requireAccess]);
+  }, []);
 
   const importBackupAction = useCallback(async (payload: BackupPayload) => {
-    requireAccess(true);
     const checked = validateBackupJson(JSON.stringify(payload));
     if (!checked.ok) throw new Error(checked.error);
+    const sanitized: BackupPayload = {
+      ...checked.payload,
+      data: {
+        ...checked.payload.data,
+        settings: {
+          ...checked.payload.data.settings,
+          accessLevel: 'member',
+          staffMode: false,
+          activeBureauMemberId: null,
+        },
+      },
+    };
     await security.revokeBureauPin();
     setHasPin(false);
-    await repo.replaceAllDataFromBackup(checked.payload);
+    await repo.replaceAllDataFromBackup(sanitized);
     setPendingEncryptedBackup(null);
     await rescheduleAllActiveLoans(
-      checked.payload.data.loans, checked.payload.data.loanRepayments,
-      checked.payload.data.settings.language, checked.payload.data.settings.alertDaysBefore,
+      sanitized.data.loans, sanitized.data.loanRepayments,
+      sanitized.data.settings.language, sanitized.data.settings.alertDaysBefore,
       async (loan, ids) => { await repo.upsertLoan({ ...loan, notificationIds: ids }); }, true
     );
     await refresh();
     setBookVersion(value => value + 1);
-  }, [refresh, requireAccess]);
+  }, [refresh]);
 
   const loadSampleDataAction = useCallback(async () => {
     requireAccess(true);
@@ -715,7 +765,7 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
     sample.data.settings.language = settings.language;
     sample.data.settings.accessLevel = 'member';
     sample.data.settings.staffMode = false;
-    sample.data.settings.appLockEnabled = true;
+    sample.data.settings.appLockEnabled = settings.appLockEnabled;
     await security.revokeBureauPin();
     setHasPin(false);
     await repo.replaceAllDataFromBackup(sample);

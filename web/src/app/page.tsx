@@ -11,6 +11,7 @@ import {
   Download,
   Heart,
   ListChecks,
+  LockOpen,
   Plus,
   Share2,
   Sparkles,
@@ -242,11 +243,19 @@ export default function HomePage() {
               </div>
             ) : (
               <div className="mt-2 flex justify-center">
-                <PrimaryButton
-                  label={t.home.newMeeting}
-                  icon={<Plus className="w-[18px] h-[18px]" />}
-                  href="/meetings"
-                />
+                {permissions.canManageMeetings ? (
+                  <PrimaryButton
+                    label={t.home.newMeeting}
+                    icon={<Plus className="w-[18px] h-[18px]" />}
+                    href="/meetings"
+                  />
+                ) : (
+                  <SecondaryButton
+                    label={t.meetings.adminSignInToCreate}
+                    icon={<LockOpen className="w-[18px] h-[18px]" />}
+                    href="/settings"
+                  />
+                )}
               </div>
             )}
           </Card>

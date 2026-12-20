@@ -6,6 +6,7 @@ import React, { useMemo, useState } from 'react';
 import {
   BookOpen,
   Check,
+  LockOpen,
   PlusCircle,
   RefreshCw,
   Rocket,
@@ -256,7 +257,14 @@ export default function MeetingsPage() {
           disabled={activeMembers.length === 0}
           className="w-full"
         />
-      ) : null}
+      ) : (
+        <SecondaryButton
+          label={t.meetings.adminSignInToCreate}
+          icon={<LockOpen className="w-[18px] h-[18px]" />}
+          href="/settings"
+          className="w-full"
+        />
+      )}
 
       {activeMembers.length === 0 ? (
         <Card>

@@ -37,19 +37,29 @@ import {
 } from '../domain/types';
 import { translations, type TranslationDict } from '../i18n/translations';
 import * as cloudSync from '../services/webCloudSync';
-import type { CloudGroupSnapshot, SyncStatus } from '../services/webCloudSync';
+import type {
+  AccessLevelSyncResult,
+  CloudGroupSnapshot,
+  SyncStatus,
+} from '../services/webCloudSync';
+
+export type UnlockResult = AccessLevelSyncResult;
 
 function createId(prefix: string): string {
   return `${prefix}_${randomHex(8)}`;
 }
 
 function normalizeLoans(loans: Loan[], repayments: LoanRepayment[]): Loan[] {
+  const repaymentsByLoan = new Map<string, LoanRepayment[]>();
+  for (const r of repayments) {
+    const list = repaymentsByLoan.get(r.loanId);
+    if (list) list.push(r);
+    else repaymentsByLoan.set(r.loanId, [r]);
+  }
   return loans.map((loan) => ({
     ...loan,
-    status: calculateLoanSummary(
-      loan,
-      repayments.filter((r) => r.loanId === loan.id)
-    ).isFullyRepaid
+    status: calculateLoanSummary(loan, repaymentsByLoan.get(loan.id) ?? [])
+      .isFullyRepaid
       ? 'repaid'
       : 'active',
   }));
@@ -73,8 +83,11 @@ export interface BookContextValue {
   loanRepayments: LoanRepayment[];
   setupSuperAdminPin: (pin: string) => Promise<void>;
   setupBureauPin: (pin: string) => Promise<void>;
-  unlockSuperAdminWithPin: (pin: string) => Promise<boolean>;
-  unlockBureauAdminWithPin: (memberId: string, pin: string) => Promise<boolean>;
+  unlockSuperAdminWithPin: (pin: string) => Promise<UnlockResult>;
+  unlockBureauAdminWithPin: (
+    memberId: string,
+    pin: string
+  ) => Promise<UnlockResult>;
   lockAdminMode: () => Promise<void>;
   toggleEligibleAdminRole: (role: MemberRole) => Promise<void>;
   assignRoleToMember: (memberId: string, role: MemberRole) => Promise<void>;
@@ -135,8 +148,12 @@ export interface BookContextValue {
   importBackup: (payload: BackupPayload) => Promise<void>;
   loadSampleData: () => Promise<void>;
   resetAllData: () => Promise<void>;
-  createCloudSpace: () => Promise<string>;
+  createCloudSpace: (input: {
+    superPin: string;
+    bureauPin?: string;
+  }) => Promise<string>;
   joinCloudSpace: (inviteCode: string) => Promise<void>;
+  rotateCloudInviteCode: () => Promise<string>;
   syncNow: () => Promise<void>;
   disconnectCloudSpace: () => Promise<void>;
 }
@@ -159,6 +176,7 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
     ledger.settings.syncRevision
   );
   const isApplyingRemoteRef = useRef(false);
+  const pushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Load immediately from IndexedDB on mount — ZERO startup fingerprint/biometric lock
   useEffect(() => {
@@ -208,7 +226,7 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const pushLocalToCloud = useCallback(
-    async (includePins = false) => {
+    async (pinUpdate?: { newSuperPin?: string; newBureauPin?: string }) => {
       if (!cloudConfigured) return;
       const current = ledgerRef.current;
       const { cloudGroupId, accessLevel } = current.settings;
@@ -217,10 +235,6 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
       setSyncStatus('syncing');
       try {
         const payload = toBackupPayload(current);
-        const pinMaterial =
-          includePins && accessLevel === 'super_admin'
-            ? await storage.exportPinMaterial()
-            : undefined;
         const activeMember = current.members.find(
           (m) =>
             m.id ===
@@ -231,12 +245,17 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
           groupId: cloudGroupId,
           payload,
           updatedByLabel: activeMember?.fullName ?? accessLevel,
-          pinMaterial,
+          newSuperPin:
+            accessLevel === 'super_admin' ? pinUpdate?.newSuperPin : undefined,
+          newBureauPin:
+            accessLevel === 'super_admin' ? pinUpdate?.newBureauPin : undefined,
         });
         latestRevisionRef.current = Math.max(
           latestRevisionRef.current,
           res.revision
         );
+        setHasSuperPin(res.hasSuperPin);
+        setHasPin(res.hasBureauPin);
         const nextSnap: LedgerSnapshot = {
           ...ledgerRef.current,
           settings: {
@@ -256,21 +275,39 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
     [cloudConfigured, toBackupPayload]
   );
 
+  const scheduleCloudPush = useCallback(() => {
+    if (!cloudConfigured) return;
+    if (pushTimerRef.current) clearTimeout(pushTimerRef.current);
+    pushTimerRef.current = setTimeout(() => {
+      pushTimerRef.current = null;
+      void pushLocalToCloud();
+    }, 400);
+  }, [cloudConfigured, pushLocalToCloud]);
+
+  useEffect(() => {
+    return () => {
+      if (pushTimerRef.current) {
+        clearTimeout(pushTimerRef.current);
+        pushTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const commitLedger = useCallback(
     async (
       updater: (prev: LedgerSnapshot) => LedgerSnapshot,
-      options?: { push?: boolean; includePins?: boolean }
+      options?: { push?: boolean }
     ) => {
       const next = updater(ledgerRef.current);
       ledgerRef.current = next;
       setLedger(next);
       await storage.saveLedgerSnapshot(next);
       if (options?.push) {
-        void pushLocalToCloud(Boolean(options.includePins));
+        scheduleCloudPush();
       }
       return next;
     },
-    [pushLocalToCloud]
+    [scheduleCloudPush]
   );
 
   const applyRemoteSnapshot = useCallback(
@@ -281,13 +318,8 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
       if (isApplyingRemoteRef.current) return;
       isApplyingRemoteRef.current = true;
       try {
-        await storage.importPinMaterial(snapshot.pinMaterial);
-        const [pinSet, superSet] = await Promise.all([
-          storage.hasBureauPin(),
-          storage.hasSuperAdminPin(),
-        ]);
-        setHasPin(pinSet);
-        setHasSuperPin(superSet);
+        setHasSuperPin(snapshot.hasSuperPin);
+        setHasPin(snapshot.hasBureauPin);
 
         const currentSettings = ledgerRef.current.settings;
         const nextAccessLevel = options?.forceMemberMode
@@ -345,6 +377,8 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
         setSyncStatus('syncing');
         const snapshot = await cloudSync.pullCloudGroup(groupId);
         if (cancelled) return;
+        setHasSuperPin(snapshot.hasSuperPin);
+        setHasPin(snapshot.hasBureauPin);
         if (snapshot.revision > latestRevisionRef.current) {
           await applyRemoteSnapshot(snapshot);
         } else {
@@ -373,38 +407,74 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
 
   const setupSuperAdminPinAction = useCallback(
     async (pin: string) => {
-      await storage.setSuperAdminPin(pin);
+      const clean = pin.trim();
+      await storage.setSuperAdminPin(clean);
       setHasSuperPin(true);
-      await commitLedger(
-        (prev) => ({
-          ...prev,
-          settings: {
-            ...prev.settings,
-            accessLevel: 'super_admin',
-            staffMode: true,
-            activeBureauMemberId: null,
-          },
-        }),
-        { push: true, includePins: true }
-      );
+      const next = await commitLedger((prev) => ({
+        ...prev,
+        settings: {
+          ...prev.settings,
+          accessLevel: 'super_admin',
+          staffMode: true,
+          activeBureauMemberId: null,
+        },
+      }));
+      if (cloudConfigured && next.settings.cloudGroupId) {
+        if (pushTimerRef.current) {
+          clearTimeout(pushTimerRef.current);
+          pushTimerRef.current = null;
+        }
+        await pushLocalToCloud({ newSuperPin: clean });
+      }
     },
-    [commitLedger]
+    [commitLedger, cloudConfigured, pushLocalToCloud]
   );
 
   const setupBureauPinAction = useCallback(
     async (pin: string) => {
-      await storage.setBureauPin(pin);
+      const clean = pin.trim();
+      await storage.setBureauPin(clean);
       setHasPin(true);
-      void pushLocalToCloud(true);
+      if (
+        cloudConfigured &&
+        ledgerRef.current.settings.cloudGroupId &&
+        ledgerRef.current.settings.accessLevel === 'super_admin'
+      ) {
+        if (pushTimerRef.current) {
+          clearTimeout(pushTimerRef.current);
+          pushTimerRef.current = null;
+        }
+        await pushLocalToCloud({ newBureauPin: clean });
+      }
     },
-    [pushLocalToCloud]
+    [cloudConfigured, pushLocalToCloud]
   );
 
   const unlockSuperAdminWithPinAction = useCallback(
-    async (pin: string): Promise<boolean> => {
-      const ok = await storage.verifySuperAdminPin(pin);
-      if (ok) {
-        const next = await commitLedger((prev) => ({
+    async (pin: string): Promise<UnlockResult> => {
+      const clean = pin.trim();
+      if (!storage.isValidPin(clean)) {
+        return { ok: false, reason: 'invalid_pin' };
+      }
+
+      const current = ledgerRef.current;
+      if (cloudConfigured && current.settings.cloudGroupId) {
+        let res: AccessLevelSyncResult;
+        try {
+          res = await cloudSync.syncDeviceAccessLevel({
+            groupId: current.settings.cloudGroupId,
+            accessLevel: 'super_admin',
+            memberId: current.settings.currentMemberId,
+            pin: clean,
+          });
+        } catch {
+          return { ok: false, reason: 'offline' };
+        }
+        if (!res.ok) return res;
+
+        await storage.setSuperAdminPin(clean);
+        setHasSuperPin(true);
+        await commitLedger((prev) => ({
           ...prev,
           settings: {
             ...prev.settings,
@@ -413,35 +483,58 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
             activeBureauMemberId: null,
           },
         }));
-        if (cloudConfigured && next.settings.cloudGroupId) {
-          const pins = await storage.exportPinMaterial();
-          void cloudSync
-            .syncDeviceAccessLevel({
-              groupId: next.settings.cloudGroupId,
-              accessLevel: 'super_admin',
-              memberId: next.settings.currentMemberId,
-              pinHash: pins.superAdminPinHash,
-            })
-            .catch(() => {});
-        }
+        return { ok: true };
       }
-      return ok;
+
+      const ok = await storage.verifySuperAdminPin(clean);
+      if (!ok) {
+        return { ok: false, reason: 'invalid_pin' };
+      }
+      await commitLedger((prev) => ({
+        ...prev,
+        settings: {
+          ...prev.settings,
+          accessLevel: 'super_admin',
+          staffMode: true,
+          activeBureauMemberId: null,
+        },
+      }));
+      return { ok: true };
     },
     [commitLedger, cloudConfigured]
   );
 
   const unlockBureauAdminWithPinAction = useCallback(
-    async (memberId: string, pin: string): Promise<boolean> => {
+    async (memberId: string, pin: string): Promise<UnlockResult> => {
       const current = ledgerRef.current;
       const eligible = getEligibleBureauMembers(
         current.members,
         current.settings.eligibleAdminRoles
       );
-      if (!eligible.some((m) => m.id === memberId)) return false;
+      if (!eligible.some((m) => m.id === memberId)) {
+        return { ok: false, reason: 'not_eligible' };
+      }
 
-      const ok = await storage.verifyBureauPin(pin);
-      if (ok) {
-        const next = await commitLedger((prev) => ({
+      const clean = pin.trim();
+      if (!storage.isValidPin(clean)) {
+        return { ok: false, reason: 'invalid_pin' };
+      }
+
+      if (cloudConfigured && current.settings.cloudGroupId) {
+        let res: AccessLevelSyncResult;
+        try {
+          res = await cloudSync.syncDeviceAccessLevel({
+            groupId: current.settings.cloudGroupId,
+            accessLevel: 'bureau_admin',
+            memberId,
+            pin: clean,
+          });
+        } catch {
+          return { ok: false, reason: 'offline' };
+        }
+        if (!res.ok) return res;
+
+        await commitLedger((prev) => ({
           ...prev,
           settings: {
             ...prev.settings,
@@ -450,19 +543,26 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
             activeBureauMemberId: memberId,
           },
         }));
-        if (cloudConfigured && next.settings.cloudGroupId) {
-          const pins = await storage.exportPinMaterial();
-          void cloudSync
-            .syncDeviceAccessLevel({
-              groupId: next.settings.cloudGroupId,
-              accessLevel: 'bureau_admin',
-              memberId,
-              pinHash: pins.bureauAdminPinHash,
-            })
-            .catch(() => {});
-        }
+        return { ok: true };
       }
-      return ok;
+
+      if (!(await storage.hasBureauPin())) {
+        return { ok: false, reason: 'pin_not_configured' };
+      }
+      const ok = await storage.verifyBureauPin(clean);
+      if (!ok) {
+        return { ok: false, reason: 'invalid_pin' };
+      }
+      await commitLedger((prev) => ({
+        ...prev,
+        settings: {
+          ...prev.settings,
+          accessLevel: 'bureau_admin',
+          staffMode: true,
+          activeBureauMemberId: memberId,
+        },
+      }));
+      return { ok: true };
     },
     [commitLedger, cloudConfigured]
   );
@@ -665,6 +765,9 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
       notes: string;
     }): Promise<Meeting> => {
       const s = ledgerRef.current.settings;
+      if (s.accessLevel === 'member') {
+        throw new Error('Admin authentication required');
+      }
       const meeting: Meeting = {
         id: createId('mtg'),
         title: input.title.trim(),
@@ -1039,41 +1142,110 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
     );
   }, [commitLedger]);
 
-  const createCloudSpaceAction = useCallback(async (): Promise<string> => {
+  const createCloudSpaceAction = useCallback(
+    async (input: {
+      superPin: string;
+      bureauPin?: string;
+    }): Promise<string> => {
+      const current = ledgerRef.current;
+      if (current.settings.accessLevel !== 'super_admin') {
+        throw new Error('Super Admin authentication required');
+      }
+      const cleanSuper = input.superPin.trim();
+      if (!storage.isValidPin(cleanSuper)) {
+        throw new Error('PIN must be 4 to 12 digits');
+      }
+      const cleanBureau = input.bureauPin?.trim() || '';
+      if (cleanBureau && !storage.isValidPin(cleanBureau)) {
+        throw new Error('PIN must be 4 to 12 digits');
+      }
+
+      const localHasSuper = await storage.hasSuperAdminPin();
+      if (localHasSuper) {
+        const matches = await storage.verifySuperAdminPin(cleanSuper);
+        if (!matches) {
+          throw new Error('Incorrect Super Admin PIN');
+        }
+      } else {
+        await storage.setSuperAdminPin(cleanSuper);
+        setHasSuperPin(true);
+      }
+
+      if (cleanBureau) {
+        await storage.setBureauPin(cleanBureau);
+        setHasPin(true);
+      }
+
+      setSyncStatus('syncing');
+      try {
+        const activeMember = current.members.find(
+          (m) =>
+            m.id ===
+            (current.settings.activeBureauMemberId ??
+              current.settings.currentMemberId)
+        );
+        const snapshot = await cloudSync.createCloudGroup({
+          groupName: current.settings.groupName,
+          payload: toBackupPayload(current),
+          superPin: cleanSuper,
+          bureauPin: cleanBureau || null,
+          updatedByLabel: activeMember?.fullName ?? 'Super Admin',
+        });
+        latestRevisionRef.current = snapshot.revision;
+        setHasSuperPin(snapshot.hasSuperPin);
+        setHasPin(snapshot.hasBureauPin);
+        await commitLedger((prev) => ({
+          ...prev,
+          settings: {
+            ...prev.settings,
+            cloudGroupId: snapshot.id,
+            cloudInviteCode: snapshot.inviteCode,
+            lastSyncedAt: snapshot.updatedAt,
+            syncRevision: snapshot.revision,
+          },
+        }));
+        setSyncStatus('synced');
+        return snapshot.inviteCode;
+      } catch (err) {
+        setSyncStatus('error');
+        throw err;
+      }
+    },
+    [commitLedger, toBackupPayload]
+  );
+
+  const rotateCloudInviteCodeAction = useCallback(async (): Promise<string> => {
+    const current = ledgerRef.current.settings;
+    if (
+      !cloudConfigured ||
+      !current.cloudGroupId ||
+      current.accessLevel !== 'super_admin'
+    ) {
+      throw new Error('Super Admin access required to rotate invite code');
+    }
     setSyncStatus('syncing');
     try {
-      const current = ledgerRef.current;
-      const pinMaterial = await storage.exportPinMaterial();
-      const activeMember = current.members.find(
-        (m) =>
-          m.id ===
-          (current.settings.activeBureauMemberId ??
-            current.settings.currentMemberId)
+      const res = await cloudSync.rotateCloudInviteCode(current.cloudGroupId);
+      latestRevisionRef.current = Math.max(
+        latestRevisionRef.current,
+        res.revision
       );
-      const snapshot = await cloudSync.createCloudGroup({
-        groupName: current.settings.groupName,
-        payload: toBackupPayload(current),
-        pinMaterial,
-        updatedByLabel: activeMember?.fullName ?? 'Super Admin',
-      });
-      latestRevisionRef.current = snapshot.revision;
       await commitLedger((prev) => ({
         ...prev,
         settings: {
           ...prev.settings,
-          cloudGroupId: snapshot.id,
-          cloudInviteCode: snapshot.inviteCode,
-          lastSyncedAt: snapshot.updatedAt,
-          syncRevision: snapshot.revision,
+          cloudInviteCode: res.inviteCode,
+          lastSyncedAt: res.updatedAt,
+          syncRevision: res.revision,
         },
       }));
       setSyncStatus('synced');
-      return snapshot.inviteCode;
+      return res.inviteCode;
     } catch (err) {
       setSyncStatus('error');
       throw err;
     }
-  }, [commitLedger, toBackupPayload]);
+  }, [cloudConfigured, commitLedger]);
 
   const joinCloudSpaceAction = useCallback(
     async (inviteCode: string): Promise<void> => {
@@ -1096,10 +1268,12 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
     setSyncStatus('syncing');
     try {
       const snapshot = await cloudSync.pullCloudGroup(current.cloudGroupId);
+      setHasSuperPin(snapshot.hasSuperPin);
+      setHasPin(snapshot.hasBureauPin);
       if (snapshot.revision > latestRevisionRef.current) {
         await applyRemoteSnapshot(snapshot);
       } else if (current.accessLevel !== 'member') {
-        await pushLocalToCloud(current.accessLevel === 'super_admin');
+        await pushLocalToCloud();
       } else {
         await commitLedger((prev) => ({
           ...prev,
@@ -1136,54 +1310,98 @@ export function BookProvider({ children }: { children: React.ReactNode }) {
     [ledger.settings.accessLevel]
   );
 
-  const value: BookContextValue = {
-    ready,
-    hasPin,
-    hasSuperPin,
-    cloudConfigured,
-    syncStatus,
-    settings: ledger.settings,
-    permissions,
-    t: translations[ledger.settings.language],
-    members: ledger.members,
-    meetings: ledger.meetings,
-    meetingContributions: ledger.meetingContributions,
-    solidarityContributions: ledger.solidarityContributions,
-    solidarityPayouts: ledger.solidarityPayouts,
-    loans: ledger.loans,
-    loanRepayments: ledger.loanRepayments,
-    setupSuperAdminPin: setupSuperAdminPinAction,
-    setupBureauPin: setupBureauPinAction,
-    unlockSuperAdminWithPin: unlockSuperAdminWithPinAction,
-    unlockBureauAdminWithPin: unlockBureauAdminWithPinAction,
-    lockAdminMode: lockAdminModeAction,
-    toggleEligibleAdminRole: toggleEligibleAdminRoleAction,
-    assignRoleToMember: assignRoleToMemberAction,
-    updateSettings: updateSettingsAction,
-    saveMember: saveMemberAction,
-    removeMember: removeMemberAction,
-    anonymizeMember: anonymizeMemberAction,
-    createMeeting: createMeetingAction,
-    updateMeeting: updateMeetingAction,
-    removeMeeting: removeMeetingAction,
-    saveMeetingContribution: saveMeetingContributionAction,
-    addSolidarityPayment: addSolidarityPaymentAction,
-    removeSolidarityPayment: removeSolidarityPaymentAction,
-    addSolidarityPayout: addSolidarityPayoutAction,
-    removeSolidarityPayout: removeSolidarityPayoutAction,
-    createLoan: createLoanAction,
-    addLoanRepayment: addLoanRepaymentAction,
-    removeLoanRepayment: removeLoanRepaymentAction,
-    removeLoan: removeLoanAction,
-    exportBackup: exportBackupAction,
-    importBackup: importBackupAction,
-    loadSampleData: loadSampleDataAction,
-    resetAllData: resetAllDataAction,
-    createCloudSpace: createCloudSpaceAction,
-    joinCloudSpace: joinCloudSpaceAction,
-    syncNow: syncNowAction,
-    disconnectCloudSpace: disconnectCloudSpaceAction,
-  };
+  const value = useMemo<BookContextValue>(
+    () => ({
+      ready,
+      hasPin,
+      hasSuperPin,
+      cloudConfigured,
+      syncStatus,
+      settings: ledger.settings,
+      permissions,
+      t: translations[ledger.settings.language],
+      members: ledger.members,
+      meetings: ledger.meetings,
+      meetingContributions: ledger.meetingContributions,
+      solidarityContributions: ledger.solidarityContributions,
+      solidarityPayouts: ledger.solidarityPayouts,
+      loans: ledger.loans,
+      loanRepayments: ledger.loanRepayments,
+      setupSuperAdminPin: setupSuperAdminPinAction,
+      setupBureauPin: setupBureauPinAction,
+      unlockSuperAdminWithPin: unlockSuperAdminWithPinAction,
+      unlockBureauAdminWithPin: unlockBureauAdminWithPinAction,
+      lockAdminMode: lockAdminModeAction,
+      toggleEligibleAdminRole: toggleEligibleAdminRoleAction,
+      assignRoleToMember: assignRoleToMemberAction,
+      updateSettings: updateSettingsAction,
+      saveMember: saveMemberAction,
+      removeMember: removeMemberAction,
+      anonymizeMember: anonymizeMemberAction,
+      createMeeting: createMeetingAction,
+      updateMeeting: updateMeetingAction,
+      removeMeeting: removeMeetingAction,
+      saveMeetingContribution: saveMeetingContributionAction,
+      addSolidarityPayment: addSolidarityPaymentAction,
+      removeSolidarityPayment: removeSolidarityPaymentAction,
+      addSolidarityPayout: addSolidarityPayoutAction,
+      removeSolidarityPayout: removeSolidarityPayoutAction,
+      createLoan: createLoanAction,
+      addLoanRepayment: addLoanRepaymentAction,
+      removeLoanRepayment: removeLoanRepaymentAction,
+      removeLoan: removeLoanAction,
+      exportBackup: exportBackupAction,
+      importBackup: importBackupAction,
+      loadSampleData: loadSampleDataAction,
+      resetAllData: resetAllDataAction,
+      createCloudSpace: createCloudSpaceAction,
+      joinCloudSpace: joinCloudSpaceAction,
+      rotateCloudInviteCode: rotateCloudInviteCodeAction,
+      syncNow: syncNowAction,
+      disconnectCloudSpace: disconnectCloudSpaceAction,
+    }),
+    [
+      ready,
+      hasPin,
+      hasSuperPin,
+      cloudConfigured,
+      syncStatus,
+      ledger,
+      permissions,
+      setupSuperAdminPinAction,
+      setupBureauPinAction,
+      unlockSuperAdminWithPinAction,
+      unlockBureauAdminWithPinAction,
+      lockAdminModeAction,
+      toggleEligibleAdminRoleAction,
+      assignRoleToMemberAction,
+      updateSettingsAction,
+      saveMemberAction,
+      removeMemberAction,
+      anonymizeMemberAction,
+      createMeetingAction,
+      updateMeetingAction,
+      removeMeetingAction,
+      saveMeetingContributionAction,
+      addSolidarityPaymentAction,
+      removeSolidarityPaymentAction,
+      addSolidarityPayoutAction,
+      removeSolidarityPayoutAction,
+      createLoanAction,
+      addLoanRepaymentAction,
+      removeLoanRepaymentAction,
+      removeLoanAction,
+      exportBackupAction,
+      importBackupAction,
+      loadSampleDataAction,
+      resetAllDataAction,
+      createCloudSpaceAction,
+      joinCloudSpaceAction,
+      rotateCloudInviteCodeAction,
+      syncNowAction,
+      disconnectCloudSpaceAction,
+    ]
+  );
 
   return <BookContext.Provider value={value}>{children}</BookContext.Provider>;
 }

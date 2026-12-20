@@ -133,8 +133,8 @@ export default function SettingsPage() {
   };
 
   const openUnlockSuperModal = () => {
-    if (!hasSuperPin) {
-      void unlockSuperAdminWithPin('');
+    if (!hasSuperPin && !settings.cloudGroupId) {
+      openSetPinModal('set_super');
       return;
     }
     setPinInput('');
@@ -146,6 +146,21 @@ export default function SettingsPage() {
     setPinInput('');
     setPinError(null);
     setPinModalMode(mode);
+  };
+
+  const mapUnlockError = (reason?: string): string => {
+    switch (reason) {
+      case 'locked':
+        return t.settings.pinLockedOut;
+      case 'not_eligible':
+        return t.settings.memberNotEligible;
+      case 'pin_not_configured':
+        return t.settings.pinNotConfigured;
+      case 'offline':
+        return t.settings.cloudVerifyOffline;
+      default:
+        return t.settings.wrongPin;
+    }
   };
 
   const handlePinSubmit = async () => {
@@ -168,13 +183,13 @@ export default function SettingsPage() {
     }
 
     if (pinModalMode === 'unlock_super') {
-      if (hasSuperPin && !/^\d{4,12}$/.test(cleaned)) {
+      if (!/^\d{4,12}$/.test(cleaned)) {
         setPinError(t.web.pinLengthHint);
         return;
       }
-      const ok = await unlockSuperAdminWithPin(cleaned);
-      if (!ok) {
-        setPinError(t.settings.wrongPin);
+      const res = await unlockSuperAdminWithPin(cleaned);
+      if (!res.ok) {
+        setPinError(mapUnlockError(res.reason));
         return;
       }
       setPinModalMode(null);
@@ -188,16 +203,16 @@ export default function SettingsPage() {
         setPinError(t.common.selectMember);
         return;
       }
-      if (hasPin && !/^\d{4,12}$/.test(cleaned)) {
+      if (!/^\d{4,12}$/.test(cleaned)) {
         setPinError(t.web.pinLengthHint);
         return;
       }
-      const ok = await unlockBureauAdminWithPin(
+      const res = await unlockBureauAdminWithPin(
         selectedBureauMemberId,
         cleaned
       );
-      if (!ok) {
-        setPinError(t.settings.wrongPin);
+      if (!res.ok) {
+        setPinError(mapUnlockError(res.reason));
         return;
       }
       setPinModalMode(null);
@@ -445,6 +460,21 @@ export default function SettingsPage() {
                   label={t.settings.lockAdmin}
                   icon={<Lock className="h-[18px] w-[18px]" />}
                   onClick={lockAdminMode}
+                  className="w-full"
+                />
+              </>
+            ) : !hasSuperPin && !settings.cloudGroupId ? (
+              <>
+                <PrimaryButton
+                  label={t.bureau.setSuperAdminPin}
+                  icon={<Shield className="h-[18px] w-[18px]" />}
+                  onClick={() => openSetPinModal('set_super')}
+                  className="w-full"
+                />
+                <SecondaryButton
+                  label={t.bureau.title}
+                  icon={<Users className="h-[18px] w-[18px]" />}
+                  href="/bureau"
                   className="w-full"
                 />
               </>

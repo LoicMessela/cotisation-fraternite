@@ -1,11 +1,25 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import type { PinMaterial } from '../data/webStorage';
 import type { AccessLevel, BackupPayload } from '../domain/types';
 
 // Unambiguous uppercase alphanumeric alphabet (excludes 0/O, 1/I/L)
 const INVITE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const DEFAULT_APP_ORIGIN = 'https://cotisation-fraternite.vercel.app';
 
 export type SyncStatus = 'idle' | 'syncing' | 'synced' | 'offline' | 'error';
+
+export type AccessLevelSyncReason =
+  | 'invalid_pin'
+  | 'locked'
+  | 'not_eligible'
+  | 'pin_not_configured'
+  | 'offline';
+
+export interface AccessLevelSyncResult {
+  ok: boolean;
+  reason?: AccessLevelSyncReason;
+  lockedUntil?: string | null;
+  attemptsRemaining?: number | null;
+}
 
 export interface CloudGroupSnapshot {
   id: string;
@@ -13,7 +27,8 @@ export interface CloudGroupSnapshot {
   groupName: string;
   revision: number;
   payload: BackupPayload;
-  pinMaterial: PinMaterial;
+  hasSuperPin: boolean;
+  hasBureauPin: boolean;
   updatedByLabel: string;
   updatedAt: string;
   accessLevel: AccessLevel;
@@ -21,22 +36,43 @@ export interface CloudGroupSnapshot {
 
 let client: SupabaseClient | null = null;
 
-function getSupabaseEnv(): { url: string; anonKey: string } {
-  const url = (process.env.NEXT_PUBLIC_SUPABASE_URL ?? '').trim();
-  const anonKey = (process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? '').trim();
-  return { url, anonKey };
+export function validateSupabaseConfig(
+  rawUrl: string,
+  rawAnonKey: string
+): { valid: boolean; url: string; anonKey: string } {
+  const url = rawUrl.trim().replace(/^["']|["']$/g, '');
+  const anonKey = rawAnonKey.trim().replace(/^["']|["']$/g, '');
+  if (!url || !anonKey) return { valid: false, url: '', anonKey: '' };
+  if (anonKey.startsWith('sb_secret_')) {
+    return { valid: false, url: '', anonKey: '' };
+  }
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return { valid: false, url: '', anonKey: '' };
+    }
+    return { valid: true, url: parsed.origin, anonKey };
+  } catch {
+    return { valid: false, url: '', anonKey: '' };
+  }
+}
+
+function getSupabaseEnv(): { valid: boolean; url: string; anonKey: string } {
+  return validateSupabaseConfig(
+    process.env.NEXT_PUBLIC_SUPABASE_URL ?? '',
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? ''
+  );
 }
 
 export function isCloudConfigured(): boolean {
-  const { url, anonKey } = getSupabaseEnv();
-  return Boolean(url && anonKey);
+  return getSupabaseEnv().valid;
 }
 
 export function getSupabaseClient(): SupabaseClient | null {
-  if (!isCloudConfigured()) return null;
+  const cfg = getSupabaseEnv();
+  if (!cfg.valid) return null;
   if (!client) {
-    const { url, anonKey } = getSupabaseEnv();
-    client = createClient(url, anonKey, {
+    client = createClient(cfg.url, cfg.anonKey, {
       auth: {
         autoRefreshToken: true,
         persistSession: true,
@@ -63,13 +99,26 @@ export async function ensureAnonymousSession(): Promise<string | null> {
   return data.user.id;
 }
 
-export function generateInviteCode(prefix = 'FRAT'): string {
-  let suffix = '';
-  for (let i = 0; i < 4; i += 1) {
-    const idx = Math.floor(Math.random() * INVITE_ALPHABET.length);
-    suffix += INVITE_ALPHABET[idx];
+function randomAlphabetChars(count: number): string {
+  const bytes = new Uint8Array(count);
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < count; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
   }
-  return `${prefix.toUpperCase()}-${suffix}`;
+  let out = '';
+  for (let i = 0; i < count; i += 1) {
+    out += INVITE_ALPHABET[bytes[i] % INVITE_ALPHABET.length];
+  }
+  return out;
+}
+
+export function generateInviteCode(prefix = 'FRAT'): string {
+  const part1 = randomAlphabetChars(4);
+  const part2 = randomAlphabetChars(4);
+  return `${prefix.toUpperCase()}-${part1}-${part2}`;
 }
 
 export function normalizeInviteCode(input: string): string {
@@ -78,6 +127,14 @@ export function normalizeInviteCode(input: string): string {
     .toUpperCase()
     .replace(/\s+/g, '')
     .replace(/[^A-Z0-9-]/g, '');
+}
+
+export function buildInviteLink(inviteCode: string, origin?: string): string {
+  const base =
+    origin ??
+    (typeof window !== 'undefined' ? window.location.origin : DEFAULT_APP_ORIGIN);
+  const code = normalizeInviteCode(inviteCode);
+  return `${base.replace(/\/$/, '')}/sync?code=${encodeURIComponent(code)}`;
 }
 
 function parseSnapshot(raw: Record<string, unknown>): CloudGroupSnapshot {
@@ -94,24 +151,8 @@ function parseSnapshot(raw: Record<string, unknown>): CloudGroupSnapshot {
     revision:
       typeof raw.revision === 'number' ? raw.revision : Number(raw.revision ?? 1),
     payload: raw.payload as BackupPayload,
-    pinMaterial: {
-      superAdminPinSalt:
-        typeof raw.super_admin_pin_salt === 'string'
-          ? raw.super_admin_pin_salt
-          : null,
-      superAdminPinHash:
-        typeof raw.super_admin_pin_hash === 'string'
-          ? raw.super_admin_pin_hash
-          : null,
-      bureauAdminPinSalt:
-        typeof raw.bureau_admin_pin_salt === 'string'
-          ? raw.bureau_admin_pin_salt
-          : null,
-      bureauAdminPinHash:
-        typeof raw.bureau_admin_pin_hash === 'string'
-          ? raw.bureau_admin_pin_hash
-          : null,
-    },
+    hasSuperPin: Boolean(raw.has_super_pin),
+    hasBureauPin: Boolean(raw.has_bureau_pin),
     updatedByLabel:
       typeof raw.updated_by_label === 'string' ? raw.updated_by_label : '',
     updatedAt:
@@ -125,7 +166,8 @@ function parseSnapshot(raw: Record<string, unknown>): CloudGroupSnapshot {
 export async function createCloudGroup(input: {
   groupName: string;
   payload: BackupPayload;
-  pinMaterial: PinMaterial;
+  superPin: string;
+  bureauPin?: string | null;
   updatedByLabel?: string;
   inviteCode?: string;
 }): Promise<CloudGroupSnapshot> {
@@ -139,10 +181,8 @@ export async function createCloudGroup(input: {
     p_invite_code: code,
     p_group_name: input.groupName,
     p_payload: input.payload,
-    p_super_salt: input.pinMaterial.superAdminPinSalt,
-    p_super_hash: input.pinMaterial.superAdminPinHash,
-    p_bureau_salt: input.pinMaterial.bureauAdminPinSalt,
-    p_bureau_hash: input.pinMaterial.bureauAdminPinHash,
+    p_super_pin: input.superPin.trim(),
+    p_bureau_pin: input.bureauPin?.trim() || null,
     p_updated_by: input.updatedByLabel ?? '',
   });
 
@@ -195,8 +235,15 @@ export async function pushCloudGroup(input: {
   groupId: string;
   payload: BackupPayload;
   updatedByLabel?: string;
-  pinMaterial?: PinMaterial;
-}): Promise<{ id: string; revision: number; updatedAt: string }> {
+  newSuperPin?: string | null;
+  newBureauPin?: string | null;
+}): Promise<{
+  id: string;
+  revision: number;
+  updatedAt: string;
+  hasSuperPin: boolean;
+  hasBureauPin: boolean;
+}> {
   const supabase = getSupabaseClient();
   if (!supabase) throw new Error('Cloud sync is not configured');
 
@@ -206,10 +253,8 @@ export async function pushCloudGroup(input: {
     p_group_id: input.groupId,
     p_payload: input.payload,
     p_updated_by: input.updatedByLabel ?? '',
-    p_super_salt: input.pinMaterial?.superAdminPinSalt ?? null,
-    p_super_hash: input.pinMaterial?.superAdminPinHash ?? null,
-    p_bureau_salt: input.pinMaterial?.bureauAdminPinSalt ?? null,
-    p_bureau_hash: input.pinMaterial?.bureauAdminPinHash ?? null,
+    p_new_super_pin: input.newSuperPin?.trim() || null,
+    p_new_bureau_pin: input.newBureauPin?.trim() || null,
   });
 
   if (error || !data) {
@@ -225,6 +270,8 @@ export async function pushCloudGroup(input: {
       typeof raw.updated_at === 'string'
         ? raw.updated_at
         : new Date().toISOString(),
+    hasSuperPin: Boolean(raw.has_super_pin),
+    hasBureauPin: Boolean(raw.has_bureau_pin),
   };
 }
 
@@ -232,23 +279,85 @@ export async function syncDeviceAccessLevel(input: {
   groupId: string;
   accessLevel: AccessLevel;
   memberId?: string | null;
-  pinHash?: string | null;
-}): Promise<void> {
+  pin?: string | null;
+}): Promise<AccessLevelSyncResult> {
   const supabase = getSupabaseClient();
-  if (!supabase) return;
+  if (!supabase) return { ok: false, reason: 'offline' };
 
   await ensureAnonymousSession();
 
-  const { error } = await supabase.rpc('set_device_access_level', {
+  const { data, error } = await supabase.rpc('set_device_access_level', {
     p_group_id: input.groupId,
     p_access_level: input.accessLevel,
     p_member_id: input.memberId ?? null,
-    p_pin_hash: input.pinHash ?? null,
+    p_pin: input.pin?.trim() || null,
   });
 
   if (error) {
     throw new Error(error.message);
   }
+
+  const raw = (data ?? {}) as Record<string, unknown>;
+  if (raw.ok === true) {
+    return { ok: true };
+  }
+
+  const rawReason = raw.reason;
+  const reason: AccessLevelSyncReason =
+    rawReason === 'locked' ||
+    rawReason === 'not_eligible' ||
+    rawReason === 'pin_not_configured' ||
+    rawReason === 'invalid_pin'
+      ? rawReason
+      : 'invalid_pin';
+
+  return {
+    ok: false,
+    reason,
+    lockedUntil:
+      typeof raw.locked_until === 'string' ? raw.locked_until : null,
+    attemptsRemaining:
+      typeof raw.attempts_remaining === 'number'
+        ? raw.attempts_remaining
+        : null,
+  };
+}
+
+export async function rotateCloudInviteCode(
+  groupId: string,
+  newInviteCode?: string
+): Promise<{
+  id: string;
+  inviteCode: string;
+  revision: number;
+  updatedAt: string;
+}> {
+  const supabase = getSupabaseClient();
+  if (!supabase) throw new Error('Cloud sync is not configured');
+
+  await ensureAnonymousSession();
+
+  const code = normalizeInviteCode(newInviteCode ?? generateInviteCode());
+  const { data, error } = await supabase.rpc('rotate_invite_code', {
+    p_group_id: groupId,
+    p_new_invite_code: code,
+  });
+
+  if (error || !data) {
+    throw new Error(error?.message || 'Unable to rotate invite code');
+  }
+
+  const raw = data as Record<string, unknown>;
+  return {
+    id: String(raw.id ?? groupId),
+    inviteCode: String(raw.invite_code ?? code),
+    revision:
+      typeof raw.revision === 'number' ? raw.revision : Number(raw.revision ?? 1),
+    updatedAt:
+      typeof raw.updated_at === 'string'
+        ? raw.updated_at
+        : new Date().toISOString(),
+  };
 }
 
 export function subscribeToCloudGroup(

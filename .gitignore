@@ -43,3 +43,11 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# web PWA
+web/.next/
+web/out/
+web/node_modules/
+web/.env
+web/.env.*
+!web/.env.example

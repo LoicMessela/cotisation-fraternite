@@ -410,9 +410,11 @@ function SettingsForm() {
         <SectionHeader title={t.settings.backupSection} />
         <Card>
           <Text style={[styles.mutedText, { marginBottom: spacing.md }]}>
-            {fr ? 'Les sauvegardes sont chiffrées et réservées au responsable du registre. Conservez la phrase secrète séparément.' : 'Backups are encrypted and reserved for the ledger owner. Store the passphrase separately.'}
+            {fr
+              ? 'Les sauvegardes sont chiffrées. Conservez la phrase secrète séparément pour importer ou partager le registre.'
+              : 'Backups are encrypted. Store the passphrase separately to import or share the ledger.'}
           </Text>
-          {permissions.isSuperAdmin ? (
+          {permissions.canExportBackup ? (
             <InputField
               label={fr ? 'Phrase secrète (14 à 256 caractères)' : 'Passphrase (14 to 256 characters)'}
               value={exportPassphrase}
@@ -422,7 +424,7 @@ function SettingsForm() {
             />
           ) : null}
           <View style={{ gap: spacing.sm }}>
-            {permissions.isSuperAdmin ? (
+            {permissions.canExportBackup ? (
               <PrimaryButton
                 label={t.settings.exportBackup}
                 icon="cloud-upload-outline"
@@ -430,10 +432,11 @@ function SettingsForm() {
                 disabled={backupBusy}
               />
             ) : null}
-            {permissions.isSuperAdmin ? (
-              <SecondaryButton label={t.settings.importBackup} icon="download-outline"
-                onPress={handleImport} />
-            ) : null}
+            <SecondaryButton
+              label={t.settings.importBackup}
+              icon="download-outline"
+              onPress={handleImport}
+            />
           </View>
         </Card>
 

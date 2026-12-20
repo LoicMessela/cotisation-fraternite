@@ -145,7 +145,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   recipientPaysFood: false,
   alertDaysBefore: 7,
   currentMemberId: null,
-  appLockEnabled: true,
+  appLockEnabled: false,
   targetMemberCount: 14,
   seasonName: 'Season 2026',
   seasonLaunched: false,

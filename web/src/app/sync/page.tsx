@@ -1,14 +1,18 @@
 'use client';
 
-import React, { useState } from 'react';
+import { useSearchParams } from 'next/navigation';
+import React, { Suspense, useEffect, useState } from 'react';
 import {
   Cloud,
   CloudOff,
   CloudUpload,
+  Copy,
   Info,
+  KeyRound,
   LogIn,
   RefreshCw,
   Share2,
+  Shield,
   Unlink,
 } from 'lucide-react';
 import {
@@ -20,7 +24,7 @@ import {
   StatusPill,
 } from '@/components/UI';
 import { useBook } from '@/context/BookContext';
-import { normalizeInviteCode } from '@/services/webCloudSync';
+import { buildInviteLink, normalizeInviteCode } from '@/services/webCloudSync';
 import { shareTextOrWhatsApp } from '@/services/webExport';
 
 function formatSyncTimestamp(iso: string | null, lang: 'en' | 'fr'): string {
@@ -39,7 +43,8 @@ function formatSyncTimestamp(iso: string | null, lang: 'en' | 'fr'): string {
   }
 }
 
-export default function CloudSyncPage() {
+function CloudSyncInner() {
+  const searchParams = useSearchParams();
   const {
     settings,
     t,
@@ -48,16 +53,30 @@ export default function CloudSyncPage() {
     syncStatus,
     createCloudSpace,
     joinCloudSpace,
+    rotateCloudInviteCode,
     syncNow,
     disconnectCloudSpace,
   } = useBook();
 
   const [inviteCodeInput, setInviteCodeInput] = useState('');
+  const [linkDetected, setLinkDetected] = useState(false);
+  const [superPinInput, setSuperPinInput] = useState('');
+  const [bureauPinInput, setBureauPinInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{
     tone: 'success' | 'error';
     text: string;
   } | null>(null);
+
+  useEffect(() => {
+    const rawCode = searchParams.get('code');
+    if (!rawCode) return;
+    const normalized = normalizeInviteCode(rawCode);
+    if (normalized.length >= 4) {
+      setInviteCodeInput(normalized);
+      setLinkDetected(true);
+    }
+  }, [searchParams]);
 
   const isConnected = Boolean(
     settings.cloudGroupId && settings.cloudInviteCode
@@ -80,10 +99,26 @@ export default function CloudSyncPage() {
   })();
 
   const handleCreateSpace = async () => {
+    const cleanSuper = superPinInput.trim();
+    const cleanBureau = bureauPinInput.trim();
+    if (!/^\d{4,12}$/.test(cleanSuper)) {
+      setStatusMessage({ tone: 'error', text: t.settings.pinTooShort });
+      return;
+    }
+    if (cleanBureau && !/^\d{4,12}$/.test(cleanBureau)) {
+      setStatusMessage({ tone: 'error', text: t.settings.pinTooShort });
+      return;
+    }
+
     setBusy(true);
     setStatusMessage(null);
     try {
-      const code = await createCloudSpace();
+      const code = await createCloudSpace({
+        superPin: cleanSuper,
+        bureauPin: cleanBureau || undefined,
+      });
+      setSuperPinInput('');
+      setBureauPinInput('');
       setStatusMessage({
         tone: 'success',
         text: `${t.sync.groupCreated}: ${code}`,
@@ -109,6 +144,7 @@ export default function CloudSyncPage() {
     try {
       await joinCloudSpace(normalized);
       setInviteCodeInput('');
+      setLinkDetected(false);
       setStatusMessage({ tone: 'success', text: t.sync.groupJoined });
     } catch (err) {
       setStatusMessage({
@@ -138,9 +174,46 @@ export default function CloudSyncPage() {
 
   const handleShareInvite = async () => {
     if (busy || !settings.cloudInviteCode) return;
+    const link = buildInviteLink(settings.cloudInviteCode);
     await shareTextOrWhatsApp(
-      `${settings.groupName}\n${t.sync.inviteCode}: ${settings.cloudInviteCode}`
+      `${settings.groupName}\n${link}\n${t.sync.inviteCode}: ${settings.cloudInviteCode}`
     );
+  };
+
+  const handleCopyInviteLink = async () => {
+    if (busy || !settings.cloudInviteCode) return;
+    const link = buildInviteLink(settings.cloudInviteCode);
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(link);
+        setStatusMessage({ tone: 'success', text: t.sync.inviteLinkCopied });
+        return;
+      }
+    } catch {
+      // Fall back to share helper
+    }
+    await shareTextOrWhatsApp(link);
+  };
+
+  const handleRotateCode = async () => {
+    if (busy || !permissions.isSuperAdmin) return;
+    if (!window.confirm(t.sync.rotateCodeConfirm)) return;
+    setBusy(true);
+    setStatusMessage(null);
+    try {
+      const nextCode = await rotateCloudInviteCode();
+      setStatusMessage({
+        tone: 'success',
+        text: `${t.sync.codeRotated}: ${nextCode}`,
+      });
+    } catch (err) {
+      setStatusMessage({
+        tone: 'error',
+        text: err instanceof Error ? err.message : t.sync.offlineSaved,
+      });
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleDisconnect = async () => {
@@ -212,7 +285,7 @@ export default function CloudSyncPage() {
               {t.sync.inviteCode}
             </p>
             <div className="rounded-[12px] border border-[#D5E8DC] bg-[#EDF5F0] px-4 py-3 text-center">
-              <p className="select-all text-[24px] leading-[30px] font-semibold tracking-[0.08em] text-[#14532D] tabular-nums">
+              <p className="select-all text-[22px] leading-[28px] font-semibold tracking-[0.06em] text-[#14532D] tabular-nums break-all">
                 {settings.cloudInviteCode}
               </p>
             </div>
@@ -233,12 +306,28 @@ export default function CloudSyncPage() {
                 className="w-full"
               />
               <SecondaryButton
-                label={t.sync.shareInvite}
+                label={t.sync.shareInviteLink}
                 icon={<Share2 className="h-[18px] w-[18px]" />}
                 onClick={handleShareInvite}
                 disabled={busy}
                 className="w-full"
               />
+              <SecondaryButton
+                label={t.sync.copyInviteLink}
+                icon={<Copy className="h-[18px] w-[18px]" />}
+                onClick={handleCopyInviteLink}
+                disabled={busy}
+                className="w-full"
+              />
+              {permissions.isSuperAdmin ? (
+                <SecondaryButton
+                  label={t.sync.rotateCode}
+                  icon={<KeyRound className="h-[18px] w-[18px]" />}
+                  onClick={handleRotateCode}
+                  disabled={busy}
+                  className="w-full"
+                />
+              ) : null}
               <SecondaryButton
                 label={t.sync.disconnect}
                 icon={<Unlink className="h-[18px] w-[18px]" />}
@@ -252,10 +341,15 @@ export default function CloudSyncPage() {
         </div>
       ) : (
         <>
-          {/* Join Existing Group Card (Open to Everyone) */}
+          {/* Join Existing Group Card (1-tap friendly for new members) */}
           <div>
             <SectionHeader title={t.sync.joinPromptTitle} />
             <Card>
+              {linkDetected ? (
+                <div className="mb-3 rounded-[10px] border border-[#D5E8DC] bg-[#EDF5F0] px-3 py-2 text-[13px] leading-[18px] font-medium text-[#166534]">
+                  {t.sync.inviteLinkDetected}
+                </div>
+              ) : null}
               <p className="mb-3 text-[13px] leading-[18px] text-[#857F76]">
                 {t.sync.joinPromptHint}
               </p>
@@ -263,7 +357,10 @@ export default function CloudSyncPage() {
                 <InputField
                   label={t.sync.inviteCode}
                   value={inviteCodeInput}
-                  onValueChange={setInviteCodeInput}
+                  onValueChange={(val) => {
+                    setInviteCodeInput(val);
+                    if (linkDetected) setLinkDetected(false);
+                  }}
                   placeholder={t.sync.inviteCodePlaceholder}
                 />
                 <PrimaryButton
@@ -277,26 +374,64 @@ export default function CloudSyncPage() {
             </Card>
           </div>
 
-          {/* Create Group Space Card (Super Admin Only) */}
-          {permissions.isSuperAdmin ? (
-            <div>
-              <SectionHeader title={t.sync.createGroup} />
-              <Card>
-                <p className="mb-3 text-[13px] leading-[18px] text-[#857F76]">
-                  {t.sync.subtitle}
-                </p>
-                <PrimaryButton
-                  label={t.sync.createGroup}
-                  icon={<CloudUpload className="h-[18px] w-[18px]" />}
-                  onClick={handleCreateSpace}
-                  disabled={busy}
-                  className="w-full"
-                />
-              </Card>
-            </div>
-          ) : null}
+          {/* Create Group Space Card (Requires Super Admin Authentication) */}
+          <div>
+            <SectionHeader title={t.sync.createGroup} />
+            <Card>
+              {permissions.isSuperAdmin ? (
+                <div className="space-y-3">
+                  <p className="text-[13px] leading-[18px] text-[#857F76]">
+                    {t.sync.confirmSuperPinHint}
+                  </p>
+                  <InputField
+                    label={`${t.sync.confirmSuperPinLabel} (${t.web.pinLengthHint})`}
+                    value={superPinInput}
+                    onValueChange={setSuperPinInput}
+                    placeholder={t.settings.newPinPlaceholder}
+                    type="password"
+                    inputMode="numeric"
+                  />
+                  <InputField
+                    label={`${t.sync.optionalBureauPinLabel} (${t.web.pinLengthHint})`}
+                    value={bureauPinInput}
+                    onValueChange={setBureauPinInput}
+                    placeholder={t.settings.newPinPlaceholder}
+                    type="password"
+                    inputMode="numeric"
+                  />
+                  <PrimaryButton
+                    label={t.sync.createGroup}
+                    icon={<CloudUpload className="h-[18px] w-[18px]" />}
+                    onClick={handleCreateSpace}
+                    disabled={busy}
+                    className="w-full"
+                  />
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <p className="text-[13px] leading-[18px] text-[#857F76]">
+                    {t.sync.superAdminRequiredToCreate}
+                  </p>
+                  <SecondaryButton
+                    label={t.sync.signInSuperAdmin}
+                    icon={<Shield className="h-[18px] w-[18px]" />}
+                    href="/settings"
+                    className="w-full"
+                  />
+                </div>
+              )}
+            </Card>
+          </div>
         </>
       )}
     </div>
+  );
+}
+
+export default function CloudSyncPage() {
+  return (
+    <Suspense fallback={null}>
+      <CloudSyncInner />
+    </Suspense>
   );
 }

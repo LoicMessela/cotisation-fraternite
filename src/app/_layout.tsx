@@ -1,7 +1,7 @@
 import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import React, { useEffect, useState } from 'react';
-import { Image, Platform, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Image, Platform, StyleSheet, Text, View } from 'react-native';
 import { preventScreenCaptureAsync, enableAppSwitcherProtectionAsync } from 'expo-screen-capture';
 import {
   SafeAreaProvider,
@@ -13,7 +13,7 @@ import { BookProvider, useBook } from '../context/BookContext';
 import { colors, radius, spacing } from '../theme/tokens';
 
 function RootNavigator() {
-  const { ready, appUnlocked, startupError, permissions, unlockApp, settings, t } = useBook();
+  const { ready, appUnlocked, startupError, unlockApp, settings, t } = useBook();
   const insets = useSafeAreaInsets();
   const [splashDone, setSplashDone] = useState(false);
 
@@ -48,7 +48,16 @@ function RootNavigator() {
     );
   }
 
-  if (!appUnlocked || !ready) {
+  if (!ready) {
+    return (
+      <View style={styles.center}>
+        <StatusBar style="dark" />
+        <ActivityIndicator size="large" color={colors.primary} />
+      </View>
+    );
+  }
+
+  if (settings.appLockEnabled && !appUnlocked) {
     return (
       <View
         style={[
@@ -107,16 +116,12 @@ function RootNavigator() {
           contentStyle: { backgroundColor: colors.background },
         }}
       >
+        <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+        <Stack.Screen name="meeting/[id]" options={{ title: t.meetings.title }} />
+        <Stack.Screen name="loan/[id]" options={{ title: t.loans.title }} />
+        <Stack.Screen name="member/[id]" options={{ title: t.members.profileTitle }} />
+        <Stack.Screen name="bureau" options={{ title: t.bureau.title }} />
         <Stack.Screen name="settings" options={{ title: t.settings.title }} />
-        <Stack.Protected guard={permissions.isAnyAdmin}>
-          <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
-          <Stack.Screen name="meeting/[id]" options={{ title: t.meetings.title }} />
-          <Stack.Screen name="loan/[id]" options={{ title: t.loans.title }} />
-          <Stack.Screen name="member/[id]" options={{ title: t.members.profileTitle }} />
-        </Stack.Protected>
-        <Stack.Protected guard={permissions.isSuperAdmin}>
-          <Stack.Screen name="bureau" options={{ title: t.bureau.title }} />
-        </Stack.Protected>
       </Stack>
     </>
   );

@@ -46,8 +46,8 @@ export function createEmptyLedger(): LedgerSnapshot {
   return {
     settings: {
       ...DEFAULT_SETTINGS,
-      accessLevel: 'super_admin',
-      staffMode: true,
+      accessLevel: 'member',
+      staffMode: false,
       appLockEnabled: false,
     },
     members: [],
@@ -60,23 +60,42 @@ export function createEmptyLedger(): LedgerSnapshot {
   };
 }
 
+let idbPromise: Promise<IDBDatabase | null> | null = null;
+
 function openIdb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  return new Promise((resolve) => {
-    try {
-      const req = indexedDB.open(DB_NAME, DB_VERSION);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(STORE_NAME)) {
-          db.createObjectStore(STORE_NAME);
-        }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
-    } catch {
-      resolve(null);
-    }
-  });
+  if (!idbPromise) {
+    idbPromise = new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(DB_NAME, DB_VERSION);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(STORE_NAME)) {
+            db.createObjectStore(STORE_NAME);
+          }
+        };
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onclose = () => {
+            idbPromise = null;
+          };
+          db.onversionchange = () => {
+            db.close();
+            idbPromise = null;
+          };
+          resolve(db);
+        };
+        req.onerror = () => {
+          idbPromise = null;
+          resolve(null);
+        };
+      } catch {
+        idbPromise = null;
+        resolve(null);
+      }
+    });
+  }
+  return idbPromise;
 }
 
 async function kvGet<T>(key: string): Promise<T | null> {
@@ -115,15 +134,17 @@ async function kvSet<T>(key: string, value: T): Promise<void> {
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
       });
+      return;
     } catch {
-      // Fall through to localStorage mirror
+      idbPromise = null;
+      // Fall through to localStorage fallback
     }
   }
   if (typeof localStorage !== 'undefined') {
     try {
       localStorage.setItem(`${DB_NAME}:${key}`, JSON.stringify(value));
     } catch {
-      // Ignore quota errors if IDB succeeded
+      // Ignore quota errors when storage is unavailable
     }
   }
 }
@@ -210,7 +231,7 @@ export async function setSuperAdminPin(pin: string): Promise<void> {
 
 export async function verifySuperAdminPin(pin: string): Promise<boolean> {
   const pins = await exportPinMaterial();
-  if (!pins.superAdminPinSalt || !pins.superAdminPinHash) return true;
+  if (!pins.superAdminPinSalt || !pins.superAdminPinHash) return false;
   return verifyPin(pin.trim(), pins.superAdminPinSalt, pins.superAdminPinHash);
 }
 

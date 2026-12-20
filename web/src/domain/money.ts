@@ -3,6 +3,37 @@ import type { Language } from './types';
 // Shared with the backup validator. Leave room for aggregate balances and interest.
 export const MAX_AMOUNT_CENTS = 100_000_000_000;
 
+const EUR_FORMATTERS = new Map<string, Intl.NumberFormat>();
+const DATE_FORMATTERS = new Map<string, Intl.DateTimeFormat>();
+
+function getEurFormatter(lang: Language, hasDecimals: boolean): Intl.NumberFormat {
+  const key = `${lang}:${hasDecimals ? '2' : '0'}`;
+  let formatter = EUR_FORMATTERS.get(key);
+  if (!formatter) {
+    const locale = lang === 'fr' ? 'fr-FR' : 'en-IE';
+    formatter = new Intl.NumberFormat(locale, {
+      minimumFractionDigits: hasDecimals ? 2 : 0,
+      maximumFractionDigits: hasDecimals ? 2 : 0,
+    });
+    EUR_FORMATTERS.set(key, formatter);
+  }
+  return formatter;
+}
+
+function getDateFormatter(lang: Language): Intl.DateTimeFormat {
+  let formatter = DATE_FORMATTERS.get(lang);
+  if (!formatter) {
+    const locale = lang === 'fr' ? 'fr-FR' : 'en-GB';
+    formatter = new Intl.DateTimeFormat(locale, {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+    });
+    DATE_FORMATTERS.set(lang, formatter);
+  }
+  return formatter;
+}
+
 /**
  * Formats integer cents into a clean Euro string (e.g., 700000 -> "7,000 €" or "7 000 €").
  * Shows decimals only when cents are non-zero (e.g., 5025 -> "50.25 €").
@@ -10,12 +41,7 @@ export const MAX_AMOUNT_CENTS = 100_000_000_000;
 export function formatEur(cents: number, lang: Language = 'en'): string {
   const euros = cents / 100;
   const hasDecimals = Math.abs(cents % 100) !== 0;
-  const locale = lang === 'fr' ? 'fr-FR' : 'en-IE';
-  const formatted = new Intl.NumberFormat(locale, {
-    minimumFractionDigits: hasDecimals ? 2 : 0,
-    maximumFractionDigits: hasDecimals ? 2 : 0,
-  }).format(euros);
-  return `${formatted} €`;
+  return `${getEurFormatter(lang, hasDecimals).format(euros)} €`;
 }
 
 /**
@@ -69,12 +95,7 @@ export function toIsoDate(date: Date): string {
 export function formatDisplayDate(isoDate: string, lang: Language = 'en'): string {
   if (!isoDate) return '';
   const date = parseIsoDate(isoDate);
-  const locale = lang === 'fr' ? 'fr-FR' : 'en-GB';
-  return new Intl.DateTimeFormat(locale, {
-    day: 'numeric',
-    month: 'short',
-    year: 'numeric',
-  }).format(date);
+  return getDateFormatter(lang).format(date);
 }
 
 /**
