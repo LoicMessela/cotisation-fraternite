@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { usePathname } from 'next/navigation';
+import { usePathname, useRouter } from 'next/navigation';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Banknote,
@@ -14,23 +14,46 @@ import {
   Users,
 } from 'lucide-react';
 import { useBook } from '@/context/BookContext';
+import {
+  hasSeenOnboarding,
+  markOnboardingSeen,
+  REPLAY_ONBOARDING_EVENT,
+} from '@/domain/onboardingSteps';
 import { LoadingSplash } from './LoadingSplash';
+import { OnboardingMotion } from './OnboardingMotion';
 
 const SPLASH_KEY = 'fraternite_splash_seen';
 
 export function SplashGate({ children }: { children: React.ReactNode }) {
   const { t } = useBook();
+  const pathname = usePathname();
+  const router = useRouter();
   const [showSplash, setShowSplash] = useState(false);
+  const [showOnboarding, setShowOnboarding] = useState(false);
 
   useEffect(() => {
     try {
-      const seen = window.sessionStorage.getItem(SPLASH_KEY);
-      if (!seen) {
+      const seenSplash = window.sessionStorage.getItem(SPLASH_KEY);
+      if (!seenSplash) {
         setShowSplash(true);
+      } else if (!hasSeenOnboarding()) {
+        setShowOnboarding(true);
       }
     } catch {
-      // Ignore storage errors in restricted browsing contexts
+      if (!hasSeenOnboarding()) {
+        setShowOnboarding(true);
+      }
     }
+  }, []);
+
+  useEffect(() => {
+    const handleReplay = () => {
+      setShowSplash(false);
+      setShowOnboarding(true);
+    };
+    window.addEventListener(REPLAY_ONBOARDING_EVENT, handleReplay);
+    return () =>
+      window.removeEventListener(REPLAY_ONBOARDING_EVENT, handleReplay);
   }, []);
 
   const handleFinish = useCallback(() => {
@@ -40,7 +63,21 @@ export function SplashGate({ children }: { children: React.ReactNode }) {
       // Ignore storage errors
     }
     setShowSplash(false);
+    if (!hasSeenOnboarding()) {
+      setShowOnboarding(true);
+    }
   }, []);
+
+  const handleOnboardingComplete = useCallback(
+    (destination: 'sync' | 'stay' = 'stay') => {
+      markOnboardingSeen();
+      setShowOnboarding(false);
+      if (destination === 'sync' && pathname !== '/sync') {
+        router.push('/sync');
+      }
+    },
+    [pathname, router]
+  );
 
   return (
     <>
@@ -48,6 +85,12 @@ export function SplashGate({ children }: { children: React.ReactNode }) {
         <LoadingSplash
           onFinish={handleFinish}
           skipLabel={t.web.skipSplash}
+        />
+      ) : null}
+      {!showSplash && showOnboarding ? (
+        <OnboardingMotion
+          onComplete={handleOnboardingComplete}
+          isOnSyncPage={pathname === '/sync'}
         />
       ) : null}
       {children}

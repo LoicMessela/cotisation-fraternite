@@ -124,6 +124,7 @@ export const translations = {
       emptyHint: 'Join an existing group with an invite code, import an encrypted backup file, or load a 14-member sample ledger to explore',
       installHint: 'Add to Home Screen from your browser menu for an app-like experience',
       skipSplash: 'Tap anywhere to continue',
+      replayOnboarding: 'Replay onboarding guide',
       pinLengthHint: '4 to 12 digits',
     },
     recap: {
@@ -469,6 +470,7 @@ export const translations = {
       emptyHint: 'Rejoignez un groupe avec un code d’invitation, importez une sauvegarde chiffrée ou chargez un exemple de 14 membres pour découvrir',
       installHint: 'Ajoutez à l’écran d’accueil depuis le menu de votre navigateur pour une utilisation comme une application',
       skipSplash: 'Touchez l’écran pour continuer',
+      replayOnboarding: 'Revoir le guide de démarrage',
       pinLengthHint: '4 à 12 chiffres',
     },
     recap: {

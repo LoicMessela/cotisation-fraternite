@@ -9,6 +9,7 @@ import {
   KeyRound,
   Lock,
   LockOpen,
+  PlayCircle,
   Shield,
   ShieldCheck,
   Sparkles,
@@ -26,6 +27,10 @@ import {
 } from '@/components/UI';
 import { useBook } from '@/context/BookContext';
 import { parseEurToCents } from '@/domain/money';
+import {
+  REPLAY_ONBOARDING_EVENT,
+  resetOnboardingSeen,
+} from '@/domain/onboardingSteps';
 import { getEligibleBureauMembers } from '@/domain/permissions';
 import {
   decryptAndValidateBackup,
@@ -368,6 +373,15 @@ export default function SettingsPage() {
               Français
             </button>
           </div>
+          <SecondaryButton
+            label={t.web.replayOnboarding}
+            icon={<PlayCircle className="h-[18px] w-[18px]" />}
+            onClick={() => {
+              resetOnboardingSeen();
+              window.dispatchEvent(new Event(REPLAY_ONBOARDING_EVENT));
+            }}
+            className="mt-3 w-full"
+          />
         </Card>
       </div>
 
